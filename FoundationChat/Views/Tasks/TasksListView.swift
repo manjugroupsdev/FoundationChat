@@ -811,7 +811,7 @@ private struct DailyTaskManagerCard: View {
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
-                            .background(Color(hex: 0x16A34A), in: Capsule())
+                            .background(MconnectButtonStyle.primaryColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -823,8 +823,8 @@ private struct DailyTaskManagerCard: View {
                             .foregroundStyle(Color(hex: 0xB42318))
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
-                            .background(Color.adaptiveTint(0xFEF3F2), in: Capsule())
-                            .overlay(Capsule().stroke(Color(hex: 0xFECDCA), lineWidth: 1))
+                            .background(Color.adaptiveTint(0xFEF3F2), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(hex: 0xFECDCA), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }

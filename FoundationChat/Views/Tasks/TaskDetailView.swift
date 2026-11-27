@@ -47,7 +47,7 @@ struct TaskDetailView: View {
                 } label: {
                     Text("Today's Update")
                 }
-                .buttonStyle(.mconnect(.success))
+                .buttonStyle(.mconnect(.cta))
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
             }

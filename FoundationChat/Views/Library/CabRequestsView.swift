@@ -305,13 +305,13 @@ struct CabRequestsView: View {
                 }
                 if showApprove {
                     Button("Reject") { rejecting = r }.tint(.red)
-                    Button("Approve") { confirm = .approve(r) }.tint(.green)
+                    Button("Approve") { confirm = .approve(r) }.tint(MconnectButtonStyle.primaryColor)
                 }
                 if showAssign {
-                    Button("Assign vehicle") { assigning = r }.tint(.purple)
+                    Button("Assign vehicle") { assigning = r }.tint(MconnectButtonStyle.primaryColor)
                 }
                 if showComplete {
-                    Button("Mark completed") { confirm = .complete(r) }.tint(.green)
+                    Button("Mark completed") { confirm = .complete(r) }.tint(MconnectButtonStyle.primaryColor)
                 }
             }
             .buttonStyle(.bordered)

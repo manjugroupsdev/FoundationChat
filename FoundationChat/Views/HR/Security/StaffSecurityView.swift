@@ -935,6 +935,7 @@ private struct StaffSecurityDetailSheet: View {
                 showPassword = true
             } label: {
                 Label("Generate strong password", systemImage: "sparkles")
+                    .foregroundStyle(MconnectButtonStyle.primaryColor)
             }
             Text(PasswordPolicy.ruleText)
                 .font(.footnote)
@@ -947,6 +948,7 @@ private struct StaffSecurityDetailSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .tint(MconnectButtonStyle.primaryColor)
             Button("Save Password") { Task { await savePassword() } }
                 .disabled(PasswordPolicy.problem(newPassword) != nil || isActing)
             Button(passwordStatus?.passwordExpiryExempt == true ? "Re-enable password expiry" : "Exempt from password expiry") {

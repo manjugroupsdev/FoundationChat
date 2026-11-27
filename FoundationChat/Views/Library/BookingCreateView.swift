@@ -449,7 +449,7 @@ struct BookingCreateView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
-            .tint(Color(hex: 0x2DAE12))
+            .tint(MconnectButtonStyle.primaryColor)
             .padding(.top, 4)
         } else {
             VStack(spacing: 10) {
@@ -465,7 +465,7 @@ struct BookingCreateView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
-                    .tint(Color(hex: 0x2DAE12))
+                    .tint(MconnectButtonStyle.primaryColor)
                     .disabled(isSubmitting)
 
                     Button {
@@ -483,7 +483,7 @@ struct BookingCreateView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
-                    .tint(Color(hex: 0x2DAE12))
+                    .tint(MconnectButtonStyle.primaryColor)
                     .disabled(!canCreateBooking || isSubmitting)
                 }
 
@@ -502,7 +502,7 @@ struct BookingCreateView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .tint(Color(hex: 0x2DAE12))
+                .tint(MconnectButtonStyle.primaryColor)
                 .disabled(!canCreateBooking || isSubmitting)
             }
         }
@@ -1927,7 +1927,7 @@ struct BookingCreateView: View {
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .buttonStyle(.bordered)
-                    .tint(Color(hex: 0x2DAE12))
+                    .tint(MconnectButtonStyle.primaryColor)
                 }
                 ForEach(Array(booking.flexiPaymentRows.indices), id: \.self) { index in
                     VStack(alignment: .leading, spacing: 8) {
@@ -5544,7 +5544,7 @@ private struct DirectBookingLeadLookupStatus: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .buttonStyle(.bordered)
-                    .tint(Color(hex: 0x2DAE12))
+                    .tint(MconnectButtonStyle.primaryColor)
                 }
             }
         }
@@ -5794,7 +5794,7 @@ private struct DirectBookingDateField: View {
                             showPicker = false
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: 0x2DAE12))
+                        .tint(MconnectButtonStyle.primaryColor)
                     }
                 }
             }

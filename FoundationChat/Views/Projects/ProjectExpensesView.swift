@@ -672,7 +672,7 @@ private struct ExpenseDateFilterSheet: View {
             } label: {
                 Text("Submit Date")
             }
-            .buttonStyle(.mconnect(.success))
+            .buttonStyle(.mconnect(.cta))
             .padding(.top, 20)
         }
         .padding(.horizontal, 24)
@@ -857,7 +857,7 @@ private struct ExpenseCreationSheet: View {
                     Text("Save It")
                 }
             }
-            .buttonStyle(.mconnect(.success))
+            .buttonStyle(.mconnect(.cta))
             .disabled(isSaving)
             .padding(.horizontal, 20)
             .padding(.top, 4)

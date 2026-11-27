@@ -765,7 +765,7 @@ struct LeavesListView: View {
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
                         .frame(height: 40)
-                        .background(Color(hex: 0x22C55E), in: Capsule())
+                        .background(MconnectButtonStyle.primaryColor, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(actionInFlightId != nil)

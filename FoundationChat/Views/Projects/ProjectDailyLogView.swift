@@ -301,7 +301,7 @@ struct ProjectDailyLogView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .tint(Color(hex: 0x16A34A))
+                .tint(MconnectButtonStyle.primaryColor)
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
             }
@@ -1031,7 +1031,7 @@ private struct CreateDailyLogSheet: View {
                     Text("Save Daily Log")
                 }
             }
-            .buttonStyle(.mconnect(.success))
+            .buttonStyle(.mconnect(.cta))
             .disabled(isSaving)
             .padding(.horizontal, 20)
             .padding(.top, 8)
@@ -1391,7 +1391,7 @@ private struct DprAddRecipientSheet: View {
                     Text("Add Recipient")
                 }
             }
-            .buttonStyle(.mconnect(.success))
+            .buttonStyle(.mconnect(.cta))
             .disabled(isSubmitting)
             .padding(.horizontal, 20)
             .padding(.top, 8)

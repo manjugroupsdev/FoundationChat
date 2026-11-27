@@ -564,12 +564,12 @@ private struct LandInspectionRow: View {
         } else if inspection.showsPendingActions {
             HStack(spacing: 10) {
                 Button(action: onReschedule) {
-                    actionButtonLabel("Reschedule", systemImage: "calendar.badge.clock", foreground: Color(hex: 0x16A34A))
+                    actionButtonLabel("Reschedule", systemImage: "calendar.badge.clock", foreground: .primary)
                         .frame(maxWidth: .infinity, minHeight: 48)
                         .background(Color.appSurface, in: RoundedRectangle(cornerRadius: 12))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12)
-                                .stroke(Color(hex: 0x16A34A), lineWidth: 1)
+                                .stroke(Color.secondary.opacity(0.35), lineWidth: 1)
                         )
                 }
                 .buttonStyle(.plain)
@@ -577,7 +577,7 @@ private struct LandInspectionRow: View {
                 Button(action: onAccept) {
                     actionButtonLabel(isAccepting ? "Accepting..." : "Accept", systemImage: "checkmark", foreground: .white)
                         .frame(maxWidth: .infinity, minHeight: 48)
-                        .background(Color(hex: 0x08BE00), in: RoundedRectangle(cornerRadius: 12))
+                        .background(MconnectButtonStyle.primaryColor, in: RoundedRectangle(cornerRadius: 12))
                 }
                 .buttonStyle(.plain)
                 .disabled(isAccepting)
@@ -590,7 +590,7 @@ private struct LandInspectionRow: View {
     private func disabledActionButton(_ title: String, systemImage: String?) -> some View {
         actionButtonLabel(title, systemImage: systemImage, foreground: .white)
             .frame(maxWidth: .infinity, minHeight: 48)
-            .background(Color(hex: 0x08BE00).opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+            .background(MconnectButtonStyle.primaryColor.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
             .padding(.horizontal, 4)
             .padding(.top, 2)
     }
@@ -810,7 +810,7 @@ private struct LandIdentificationDetailsSheet: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity, minHeight: 50)
-                            .background(Color(hex: 0x08BE00), in: RoundedRectangle(cornerRadius: 14))
+                            .background(MconnectButtonStyle.primaryColor, in: RoundedRectangle(cornerRadius: 14))
                     }
                     .buttonStyle(.plain)
                 }

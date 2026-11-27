@@ -1320,7 +1320,7 @@ private struct CollectionRowCard: View {
                             .frame(height: 44)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(hex: 0x16A34A))
+                    .tint(MconnectButtonStyle.primaryColor)
                 }
                 .padding(.top, 4)
             } else if let onEdit {
@@ -1345,7 +1345,7 @@ private struct CollectionRowCard: View {
                         .frame(height: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color(hex: 0x16A34A))
+                .tint(MconnectButtonStyle.primaryColor)
                 .padding(.top, 4)
             }
         }
@@ -1607,7 +1607,7 @@ private struct LoanDeskCaseCard: View {
                                 .frame(height: 44)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(Color(hex: 0x16A34A))
+                        .tint(MconnectButtonStyle.primaryColor)
                     }
                 }
             }

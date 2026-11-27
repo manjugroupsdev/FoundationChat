@@ -620,6 +620,7 @@ private struct SetStaffPasswordSheet: View {
                         showPassword = true
                     } label: {
                         Label("Generate strong password", systemImage: "sparkles")
+                            .foregroundStyle(MconnectButtonStyle.primaryColor)
                     }
                 } header: {
                     Text("Set password for \(staffName)")
@@ -635,6 +636,7 @@ private struct SetStaffPasswordSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .tint(MconnectButtonStyle.primaryColor)
                 }
                 if let errorMessage {
                     Section {
