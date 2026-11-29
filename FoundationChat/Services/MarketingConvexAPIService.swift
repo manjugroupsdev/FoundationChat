@@ -555,6 +555,19 @@ enum MarketingConvexAPIService {
         return wrapper.units ?? []
     }
 
+    /// Loan customer (B) banks and branches: the web booking form's list.
+    static func getLoanBanks(token: String) async throws -> [LoanBank] {
+        let data = try await get(
+            path: "/api/bookings/loan-banks",
+            token: token,
+            queryItems: [],
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        let wrapper = try await decode(LoanBanksResponse.self, from: data)
+        guard wrapper.success else { throw MarketingAPIError.server(wrapper.error ?? "Failed to load banks") }
+        return wrapper.banks ?? []
+    }
+
     /// Projects that have a 3D layout map and that this staff member can open.
     static func listLayoutMaps(token: String) async throws -> [LayoutMapProject] {
         let data = try await get(

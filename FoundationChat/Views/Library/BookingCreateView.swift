@@ -33,6 +33,10 @@ struct BookingCreateView: View {
 
     let initialProject: MarketingProject?
     let initialUnit: InventoryUnit?
+    /// Layout map "Book this plot" (web parity): the customer typed on the
+    /// plot or the hold's customer. The phone lookup fills the rest.
+    let initialCustomerPhone: String?
+    let initialCustomerName: String?
     let sourceContext: BookingSourceContext?
     let onCreated: ((String) -> Void)?
 
@@ -50,6 +54,7 @@ struct BookingCreateView: View {
     @State private var leadMatches: [TelecallerLeadSearchData] = []
     @State private var projects: [MarketingProject] = []
     @State private var availableUnits: [InventoryUnit] = []
+    @State private var loanBanks: [LoanBank] = []
     @State private var unitsProjectId: String?
     @State private var staff: [ConvexStaffListItem] = []
     @State private var showProjectPicker = false
@@ -107,11 +112,15 @@ struct BookingCreateView: View {
     init(
         initialProject: MarketingProject? = nil,
         initialUnit: InventoryUnit? = nil,
+        initialCustomerPhone: String? = nil,
+        initialCustomerName: String? = nil,
         sourceContext: BookingSourceContext? = nil,
         onCreated: ((String) -> Void)? = nil
     ) {
         self.initialProject = initialProject
         self.initialUnit = initialUnit
+        self.initialCustomerPhone = initialCustomerPhone
+        self.initialCustomerName = initialCustomerName
         self.sourceContext = sourceContext
         self.onCreated = onCreated
         _booking = State(initialValue: Self.seededDraft(for: sourceContext))
@@ -180,7 +189,11 @@ struct BookingCreateView: View {
     private var bookingPaymentTrackingView: some View {
         bookingDraftTrackingView
         .onChange(of: booking.customerPaymentCategory) { _, value in
-            if value != "B" { booking.loanAmountRequested = "" }
+            if value != "B" {
+                booking.loanAmountRequested = ""
+                booking.loanBankName = nil
+                booking.loanBankBranch = nil
+            }
         }
         .onChange(of: booking.paymentPlan) { _, value in
             booking.freePayment = value == "Flexi"
@@ -224,8 +237,23 @@ struct BookingCreateView: View {
         await loadStaffIfNeeded()
         await resolveSelectedProjectSpecialPaymentIfNeeded()
         scheduleBookingTypeAutofill()
+        prefillCustomerFromMap(phone: initialCustomerPhone, name: initialCustomerName)
         guard let initialUnit else { return }
         await loadPlotPrefill(for: initialUnit)
+    }
+
+    /// Layout map booking: fills the mobile and name only when empty. Setting
+    /// the phone runs the usual lookup (handleClientPhoneChange), which fills
+    /// the rest of the client details.
+    @MainActor
+    private func prefillCustomerFromMap(phone: String?, name: String?) {
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+           booking.name.directBookingNilIfBlank == nil {
+            booking.name = name
+        }
+        let digits = AppModuleFormatters.normalizePhone(phone ?? "")
+        guard digits.count == 10, AppModuleFormatters.normalizePhone(booking.phone).isEmpty else { return }
+        booking.phone = digits
     }
 
     private func cancelPendingTasks() {
@@ -867,7 +895,16 @@ struct BookingCreateView: View {
                     icon: "calendar"
                 )
             } else {
-                DirectBookingDateField("Booking Date *", text: $booking.bookingDate, defaultsToToday: true)
+                // Web parity: today back to 7 days (super admins further back).
+                DirectBookingDateField(
+                    "Booking Date *",
+                    text: $booking.bookingDate,
+                    defaultsToToday: true,
+                    maxDate: Date(),
+                    minDate: authStore.isAdmin
+                        ? nil
+                        : Calendar.current.date(byAdding: .day, value: -BookingLayoutRules.bookingDateBackDays, to: Calendar.current.startOfDay(for: Date()))
+                )
             }
             DirectBookingPickerButton(title: "Project *", value: selectedProject?.name ?? booking.projectName, placeholder: "Select Project", icon: "briefcase") {
                 Task { await loadProjectsThenShowPicker() }
@@ -1651,9 +1688,70 @@ struct BookingCreateView: View {
 
     private var customerLoanDetails: AnyView {
         guard booking.customerPaymentCategory == "B" else { return AnyView(EmptyView()) }
-        return AnyView(
-            DirectBookingTextField("Bank Loan Amount *", text: $booking.loanAmountRequested, placeholder: "Enter approved/requested loan amount", icon: "doc", keyboard: .decimalPad)
+        let bankName = Binding<String>(
+            get: { booking.loanBankName ?? "" },
+            set: { booking.loanBankName = $0.isEmpty ? nil : $0 }
         )
+        let bankBranch = Binding<String>(
+            get: { booking.loanBankBranch ?? "" },
+            set: { booking.loanBankBranch = $0.isEmpty ? nil : $0 }
+        )
+        let branches = loanBanks.first { $0.bankName == booking.loanBankName }?.branches ?? []
+        return AnyView(
+            VStack(alignment: .leading, spacing: 10) {
+                DirectBookingTextField("Bank Loan Amount *", text: $booking.loanAmountRequested, placeholder: "Enter approved/requested loan amount", icon: "doc", keyboard: .decimalPad)
+                // Web parity: pick from the bank list or type a new one.
+                loanTextWithList(
+                    DirectBookingTextField("Bank Name *", text: bankName, placeholder: "Type or pick a bank", icon: "building.columns"),
+                    options: loanBanks.map(\.bankName),
+                    accessibility: "Pick a bank"
+                ) { picked in
+                    if booking.loanBankName != picked { booking.loanBankBranch = nil }
+                    booking.loanBankName = picked
+                }
+                loanTextWithList(
+                    DirectBookingTextField("Bank Address / Branch", text: bankBranch, placeholder: "Type or pick a branch", icon: "mappin.and.ellipse"),
+                    options: branches.reduce(into: [String]()) { list, branch in
+                        if !list.contains(branch) { list.append(branch) }
+                    },
+                    accessibility: "Pick a branch"
+                ) { picked in
+                    booking.loanBankBranch = picked
+                }
+            }
+            .task { await loadLoanBanksIfNeeded() }
+        )
+    }
+
+    private func loanTextWithList(
+        _ field: DirectBookingTextField,
+        options: [String],
+        accessibility: String,
+        onPick: @escaping (String) -> Void
+    ) -> some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            field
+            if !options.isEmpty {
+                Menu {
+                    ForEach(options, id: \.self) { option in
+                        Button(option) { onPick(option) }
+                    }
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                        .background(Color.appFieldBackground, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .accessibilityLabel(accessibility)
+            }
+        }
+    }
+
+    @MainActor
+    private func loadLoanBanksIfNeeded() async {
+        guard loanBanks.isEmpty, let token = authStore.currentSession?.token else { return }
+        // An older server without the list leaves the fields as free text.
+        loanBanks = (try? await MarketingConvexAPIService.getLoanBanks(token: token)) ?? []
     }
 
     private var advancePaymentDetails: AnyView {
@@ -2075,7 +2173,9 @@ struct BookingCreateView: View {
             rowContent: { unit, isSelected in
                 selectionRow(
                     title: unit.unitNumber ?? "Unit",
-                    subtitle: unit.status,
+                    subtitle: unit.heldByMe == true
+                        ? ["Held by you", unit.holdCustomerName].compactMap { $0?.directBookingNilIfBlank }.joined(separator: " · ")
+                        : unit.status,
                     isSelected: isSelected
                 )
             },
@@ -2087,6 +2187,9 @@ struct BookingCreateView: View {
                 selectedUnit = unit
                 booking.plotId = unit.id
                 booking.plotNo = unit.unitNumber ?? ""
+                if unit.heldByMe == true {
+                    prefillCustomerFromMap(phone: unit.holdCustomerPhone, name: unit.holdCustomerName)
+                }
                 // Offers are configured on the project, not on a plot. Put
                 // the cached project values back immediately on every plot
                 // change; the plot-prefill response can then refine them.
@@ -2651,11 +2754,22 @@ struct BookingCreateView: View {
         }
 
         do {
-            let loadedUnits = try await MarketingConvexAPIService.listInventoryUnits(
+            // Web parity: free plots plus the plots this staff holds on the
+            // layout map. The held list is best effort (older servers send no
+            // heldByMe, so nothing extra shows).
+            async let openUnits = MarketingConvexAPIService.listInventoryUnits(
                 token: token,
                 projectId: project.id,
                 status: "available"
             )
+            async let heldUnits: [InventoryUnit] = (try? await MarketingConvexAPIService.listInventoryUnits(
+                token: token,
+                projectId: project.id,
+                status: "held"
+            )) ?? []
+            let open = try await openUnits
+            let mine = await heldUnits.filter { $0.heldByMe == true && !open.map(\.id).contains($0.id) }
+            let loadedUnits = (mine + open)
                 .filter(isAvailableForBooking)
                 .sorted {
                     ($0.unitNumber ?? $0.id).localizedStandardCompare($1.unitNumber ?? $1.id) == .orderedAscending
@@ -2683,9 +2797,7 @@ struct BookingCreateView: View {
     }
 
     private func isAvailableForBooking(_ unit: InventoryUnit) -> Bool {
-        let publicStatus = unit.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let rawStatus = unit.rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return publicStatus == "available" || rawStatus == "available"
+        BookingLayoutRules.isBookable(status: unit.status, rawStatus: unit.rawStatus, heldByMe: unit.heldByMe)
     }
 
     @MainActor
@@ -3277,13 +3389,31 @@ struct BookingCreateView: View {
         if mobile.count != 10 { return ("Mobile Number must be exactly 10 digits", .client) }
         if booking.name.directBookingNilIfBlank == nil { return ("Client Name is required", .client) }
         if booking.bookingDate.directBookingNilIfBlank == nil { return ("Booking Date is required", .bookingFinance) }
+        if let issue = bookingDateWindowValidation() { return issue }
         return paymentDateWindowValidation()
+    }
+
+    /// Server rule (bookings.create), checked for drafts and approvals alike:
+    /// no future date; older than 7 days only for super admins.
+    private func bookingDateWindowValidation() -> BookingValidationIssue? {
+        if booking.bookingType == "INTERNAL EXCHANGE" { return nil }
+        let today = Calendar.current.startOfDay(for: Date())
+        let oldest = authStore.isAdmin
+            ? nil
+            : Calendar.current.date(byAdding: .day, value: -BookingLayoutRules.bookingDateBackDays, to: today)
+        guard let message = BookingLayoutRules.bookingDateError(
+            dateYmd: booking.bookingDate.directBookingNilIfBlank,
+            todayYmd: AppModuleFormatters.ymd.string(from: today),
+            oldestYmd: oldest.map { AppModuleFormatters.ymd.string(from: $0) }
+        ) else { return nil }
+        return (message, .bookingFinance)
     }
 
     private func bookingValidationError(mobile: String) -> BookingValidationIssue? {
         // Keep these stages small. A single all-fields tuple made the Debug device build
         // reserve more than the iOS main-thread stack before validation could begin.
         if let issue = requiredClientIdentityValidation(mobile: mobile) { return issue }
+        if let issue = bookingDateWindowValidation() { return issue }
         if let issue = requiredClientAddressValidation() { return issue }
         if let issue = requiredClientWorkValidation() { return issue }
         if let issue = requiredBookingDetailsValidation() { return issue }
@@ -3314,6 +3444,8 @@ struct BookingCreateView: View {
             ("Mobile Number", mobile),
             ("Title", booking.title),
             ("Client Name", booking.name),
+            // Web parity: the client photo is required to send for approval.
+            ("Client Photo", booking.clientImageStorageId),
             ("Father / Spouse Name", booking.fatherSpouseName),
             ("Date of Birth", booking.dateOfBirth),
             ("Alternate Numbers", booking.alternateNumbers),
@@ -3505,6 +3637,9 @@ struct BookingCreateView: View {
         }
         if booking.customerPaymentCategory == "B", (Double(booking.loanAmountRequested) ?? 0) <= 0 {
             return ("Bank Loan Amount is required", .bookingFinance)
+        }
+        if booking.customerPaymentCategory == "B", booking.loanBankName?.directBookingNilIfBlank == nil {
+            return ("Bank Name is required", .bookingFinance)
         }
         return nil
     }
@@ -3737,7 +3872,9 @@ struct BookingCreateView: View {
     private var draftSourceKey: String {
         if let sourceContext { return sourceContext.draftSourceKey }
         let staffId = authStore.viewer?.subject ?? authStore.currentSession?.user._id ?? "anon"
-        return "standalone:\(staffId)"
+        // A booking opened on a plot (layout map) keeps its own draft, so it
+        // never overwrites the "+" booking's draft.
+        return BookingLayoutRules.standaloneDraftKey(staffId: staffId, plotId: initialUnit?.id)
     }
 
     @MainActor
@@ -4172,6 +4309,9 @@ private struct DirectBookingDraft: Codable, Equatable, Sendable {
     var advanceInstrumentDate = ""
     var customerPaymentCategory = ""
     var loanAmountRequested = ""
+    // Optional so drafts saved before these fields existed still decode.
+    var loanBankName: String?
+    var loanBankBranch: String?
     var paymentPlan = "Flexi"
     var freePayment = true
     var allotmentDueAmount = ""
@@ -4492,6 +4632,8 @@ private struct DirectBookingDraft: Codable, Equatable, Sendable {
             advanceInstrumentDate: isInstrumentPayment ? advanceInstrumentDate.directBookingNilIfBlank : nil,
             customerPaymentCategory: category,
             loanAmountRequested: category == "B" ? Double(loanAmountRequested) : nil,
+            loanBankName: category == "B" ? loanBankName?.directBookingNilIfBlank : nil,
+            loanBankBranch: category == "B" ? loanBankBranch?.directBookingNilIfBlank : nil,
             paymentPlan: plan,
             freePayment: plan == "Flexi",
             allotmentDueAmount: Double(allotmentDueAmount),
@@ -5056,14 +5198,16 @@ private struct DirectBookingDateField: View {
     @Binding var text: String
     let defaultsToToday: Bool
     let maxDate: Date?
+    let minDate: Date?
     @State private var date = Date()
     @State private var showPicker = false
 
-    init(_ title: String, text: Binding<String>, defaultsToToday: Bool = false, maxDate: Date? = nil) {
+    init(_ title: String, text: Binding<String>, defaultsToToday: Bool = false, maxDate: Date? = nil, minDate: Date? = nil) {
         self.title = title
         self._text = text
         self.defaultsToToday = defaultsToToday
         self.maxDate = maxDate
+        self.minDate = minDate
     }
 
     var body: some View {
@@ -5080,12 +5224,15 @@ private struct DirectBookingDateField: View {
             if let maxDate, date > maxDate {
                 date = maxDate
             }
+            if let minDate, date < minDate {
+                date = minDate
+            }
         }
         .sheet(isPresented: $showPicker) {
             NavigationStack {
                 VStack {
-                    if let maxDate {
-                        DatePicker(title.directBookingFieldTitle, selection: $date, in: Date.distantPast...maxDate, displayedComponents: .date)
+                    if minDate != nil || maxDate != nil {
+                        DatePicker(title.directBookingFieldTitle, selection: $date, in: (minDate ?? .distantPast)...(maxDate ?? .distantFuture), displayedComponents: .date)
                             .datePickerStyle(.graphical)
                             .padding()
                     } else {
