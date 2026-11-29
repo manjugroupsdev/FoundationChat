@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreLocation
 import Foundation
 import PhotosUI
 import SwiftUI
@@ -22,6 +23,14 @@ struct FrontDeskQRScannerView: View {
     @State private var scannedSiteVisit: ScannedSiteVisit?
     @State private var showSiteVisitOutcome = false
     @State private var outcomeSiteVisitID: String?
+    /// MMS-278: the outcome chosen after counselling (Booking / Not Booking).
+    @State private var outcomeInitial: String?
+    /// MMS-278: the scan marked the client On Site (with GPS) at this time.
+    @State private var onSiteMarkedAt: Date?
+    /// MMS-278: Start Counselling → Outcome for a QR-scanned SV.
+    @State private var counselling: SvCounsellingController?
+    /// The server has the SV & CP update flow; otherwise the scan works as before.
+    @State private var svFlowSupported = false
     @State private var lookupTask: Task<Void, Never>?
     /// "From gallery": a QR image someone shared, decoded on the phone.
     @State private var galleryItem: PhotosPickerItem?
@@ -88,8 +97,14 @@ struct FrontDeskQRScannerView: View {
                         actionError: visitorActionError,
                         isActionRunning: isVisitorActionRunning,
                         canOperateFallback: canOperateScannedSiteVisit,
+                        onSiteMarkedAt: onSiteMarkedAt,
+                        counselling: counselling,
+                        newFlow: svFlowSupported,
+                        isSiteIncharge: isScannedSiteIncharge,
+                        token: authStore.currentSession?.token,
                         onStart: startSiteVisitCounselling,
                         onOpenOutcome: openScannedSiteVisitOutcome,
+                        onChooseOutcome: chooseScannedSiteVisitOutcome,
                         onScanAnother: { showScanResult = false }
                     )
                 } else {
@@ -115,7 +130,12 @@ struct FrontDeskQRScannerView: View {
         }
         .sheet(isPresented: $showSiteVisitOutcome, onDismiss: resetScanner) {
             if let outcomeSiteVisitID {
-                SiteVisitOutcomeSheet(siteVisitId: outcomeSiteVisitID) {
+                SiteVisitOutcomeSheet(
+                    siteVisitId: outcomeSiteVisitID,
+                    initialOutcome: outcomeInitial,
+                    locksOutcome: outcomeInitial != nil,
+                    aiSuggestion: counselling?.aiSuggestion
+                ) {
                     showSiteVisitOutcome = false
                 }
                 .appLibraryNativeSheet([.large])
@@ -138,6 +158,14 @@ struct FrontDeskQRScannerView: View {
         return [visit.inchargeStaff?.id, assignedBdoId]
             .compactMap { $0 }
             .contains(staffId)
+    }
+
+    /// Start Counselling / Outcome belong to the SV's Site Incharge (admin as backup).
+    private var isScannedSiteIncharge: Bool {
+        if authStore.isAdmin { return true }
+        guard let staffId = authStore.currentSession?.user.staffId ?? authStore.currentSession?.user._id,
+              let incharge = scannedSiteVisit?.inchargeStaff?.id else { return false }
+        return staffId == incharge
     }
 
     private var scannerHeader: some View {
@@ -312,8 +340,23 @@ struct FrontDeskQRScannerView: View {
                 )
                 guard !Task.isCancelled else { return }
                 scannedSiteVisit = resolved
+                // MMS-278: the scan itself marks the client On Site (In Time +
+                // where the phone is); a QR-scanned SV runs Start Counselling →
+                // Outcome here. If marking fails, the sheet's button does it.
+                svFlowSupported = await SvFlowSupport.isSupported(token: token)
+                guard !Task.isCancelled else { return }
+                if svFlowSupported, resolved.qrScannedAt == nil,
+                   Self.canMarkOnSite(resolved, canOperate: canOperateScannedSiteVisit) {
+                    onSiteMarkedAt = await markOnSiteAtScan(token: token, siteVisitID: resolved.id)
+                    guard !Task.isCancelled else { return }
+                }
+                if svFlowSupported, resolved.qrScannedAt != nil || onSiteMarkedAt != nil {
+                    let controller = SvCounsellingController(siteVisitId: resolved.id)
+                    controller.sync(startedAt: resolved.counsellingStartedAt, stoppedAt: resolved.counsellingStoppedAt)
+                    counselling = controller
+                }
                 isResolvingInvitation = false
-                if Self.opensOutcomeDirectly(resolved, canOperate: canOperateScannedSiteVisit) {
+                if counselling == nil, Self.opensOutcomeDirectly(resolved, canOperate: canOperateScannedSiteVisit) {
                     // Counselling already started (QR scanned before): no details
                     // sheet, no countdown - straight to the SV outcome page.
                     outcomeSiteVisitID = resolved.id
@@ -330,6 +373,48 @@ struct FrontDeskQRScannerView: View {
             }
             isResolvingInvitation = false
             showScanResult = true
+        }
+    }
+
+    /// The scan may mark this client On Site (Android QrScannerFragment rule).
+    fileprivate static func canMarkOnSite(_ visit: ScannedSiteVisit, canOperate: Bool) -> Bool {
+        let status = visit.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let canStartStatus = ["scheduled", "client_started", "picked_up", "on_site"].contains(status)
+        return visit.canStartCounselling ?? (canOperate && canStartStatus)
+    }
+
+    /// QR scan → On Site with the phone's GPS (≤ 5 s; marked without a location
+    /// when there is none). Returns when it was marked, or nil if it failed.
+    @MainActor
+    private func markOnSiteAtScan(token: String, siteVisitID: String) async -> Date? {
+        let location = await Self.scanLocation()
+        do {
+            try await MarketingConvexAPIService.markSiteVisitOnSite(
+                token: token,
+                id: siteVisitID,
+                lat: location?.coordinate.latitude,
+                lng: location?.coordinate.longitude,
+                accuracyM: location.map { $0.horizontalAccuracy >= 0 ? $0.horizontalAccuracy : nil } ?? nil
+            )
+            return Date()
+        } catch {
+            return nil
+        }
+    }
+
+    @MainActor
+    private static func scanLocation() async -> CLLocation? {
+        let status = CLLocationManager().authorizationStatus
+        guard status == .authorizedWhenInUse || status == .authorizedAlways else { return nil }
+        return await withTaskGroup(of: CLLocation?.self) { group in
+            group.addTask { @MainActor in try? await OneShotLocationReader.requestLocation() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(5))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
 
@@ -461,16 +546,36 @@ struct FrontDeskQRScannerView: View {
         isVisitorActionRunning = true
         visitorActionError = nil
         defer { isVisitorActionRunning = false }
-        do {
-            try await MarketingConvexAPIService.markSiteVisitOnCounselling(token: token, id: visit.id)
-            openScannedSiteVisitOutcome()
-        } catch {
-            visitorActionError = error.localizedDescription
+        guard svFlowSupported else {
+            // Older server: as before, this starts counselling and opens the outcome.
+            do {
+                try await MarketingConvexAPIService.markSiteVisitOnCounselling(token: token, id: visit.id)
+                openScannedSiteVisitOutcome()
+            } catch {
+                visitorActionError = error.localizedDescription
+            }
+            return
+        }
+        // MMS-278: marking at the scan failed; this marks On Site (with GPS),
+        // then Start Counselling → Outcome runs here.
+        if let marked = await markOnSiteAtScan(token: token, siteVisitID: visit.id) {
+            onSiteMarkedAt = marked
+            counselling = SvCounsellingController(siteVisitId: visit.id)
+        } else {
+            visitorActionError = "Couldn't mark the client On Site. Check the connection and try again."
         }
     }
 
     private func openScannedSiteVisitOutcome() {
         guard showScanResult, outcomeSiteVisitID == nil, let id = scannedSiteVisit?.id else { return }
+        outcomeSiteVisitID = id
+        showScanResult = false
+    }
+
+    /// After counselling: Booking / Not Booking opens the outcome form for it.
+    private func chooseScannedSiteVisitOutcome(_ outcome: String) {
+        guard showScanResult, outcomeSiteVisitID == nil, let id = scannedSiteVisit?.id else { return }
+        outcomeInitial = outcome
         outcomeSiteVisitID = id
         showScanResult = false
     }
@@ -582,6 +687,11 @@ struct FrontDeskQRScannerView: View {
         invitation = nil
         scannedSiteVisit = nil
         outcomeSiteVisitID = nil
+        outcomeInitial = nil
+        onSiteMarkedAt = nil
+        counselling?.cancelPolling()
+        counselling = nil
+        svFlowSupported = false
         isSiteVisitScan = false
         scanError = nil
         visitorActionError = nil
@@ -607,8 +717,17 @@ private struct SiteVisitCounsellingSheet: View {
     let actionError: String?
     let isActionRunning: Bool
     let canOperateFallback: Bool
+    /// MMS-278: the scan marked the client On Site at this time.
+    let onSiteMarkedAt: Date?
+    /// MMS-278: Start Counselling → Outcome for a QR-scanned SV (nil: older flow).
+    let counselling: SvCounsellingController?
+    /// The server has the SV & CP update flow (else the sheet works as before).
+    let newFlow: Bool
+    let isSiteIncharge: Bool
+    let token: String?
     let onStart: () async -> Void
     let onOpenOutcome: () -> Void
+    let onChooseOutcome: (String) -> Void
     let onScanAnother: () -> Void
 
     @State private var countdown = 5
@@ -628,11 +747,16 @@ private struct SiteVisitCounsellingSheet: View {
         ["on_counselling", "picked_from_site", "dropped"].contains(normalizedStatus)
     }
     private var canStart: Bool {
-        (visit?.canStartCounselling ?? (canOperateFallback && canStartStatus))
+        counselling == nil
+            && (visit?.canStartCounselling ?? (canOperateFallback && canStartStatus))
             && !isOngoing && !isCompleted
     }
     private var canOpenOutcome: Bool {
-        (visit?.canRecordOutcome ?? canOperateFallback) && canRecordStatus && !isCompleted
+        counselling == nil
+            && (visit?.canRecordOutcome ?? canOperateFallback) && canRecordStatus && !isCompleted
+    }
+    private var canActOnScannedVisit: Bool {
+        (visit?.canRecordOutcome ?? canOperateFallback) || (visit?.canStartCounselling ?? canOperateFallback)
     }
 
     var body: some View {
@@ -693,8 +817,18 @@ private struct SiteVisitCounsellingSheet: View {
 
                             Text(accessMessage(visit))
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle((canStart || canOpenOutcome || isCompleted) ? Color.appSecondaryText : Color(hex: 0xB54708))
+                                .foregroundStyle((canStart || canOpenOutcome || isCompleted || counselling != nil) ? Color.appSecondaryText : Color(hex: 0xB54708))
                                 .fixedSize(horizontal: false, vertical: true)
+
+                            if let counselling, !isCompleted, canActOnScannedVisit {
+                                SvCounsellingGateView(
+                                    controller: counselling,
+                                    step: counselling.step(outcomeOpen: true, qrScannedIn: true),
+                                    isSiteIncharge: isSiteIncharge,
+                                    token: token,
+                                    onChoose: onChooseOutcome
+                                )
+                            }
                         }
                         .padding(20)
                     }
@@ -709,7 +843,7 @@ private struct SiteVisitCounsellingSheet: View {
                         if canStart {
                             Button { Task { await onStart() } } label: {
                                 if isActionRunning { ProgressView().frame(maxWidth: .infinity) }
-                                else { Text("Start counselling").frame(maxWidth: .infinity) }
+                                else { Text(newFlow ? "Mark client On Site" : "Start counselling").frame(maxWidth: .infinity) }
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
@@ -774,6 +908,17 @@ private struct SiteVisitCounsellingSheet: View {
 
     private func accessMessage(_ visit: ScannedSiteVisit) -> String {
         if isCompleted { return "The site visit outcome has been recorded." }
+        let inchargeName = visit.inchargeStaff?.name?.nilIfBlank ?? "the Site Incharge"
+        if counselling != nil {
+            let marked = onSiteMarkedAt.map { date -> String in
+                let formatter = DateFormatter()
+                formatter.dateFormat = "h:mm a"
+                return "Client marked On Site at \(formatter.string(from: date)). "
+            } ?? "Client is On Site. "
+            return isSiteIncharge
+                ? marked + "The recording starts when you tap Start counselling. Tap it only when counselling is starting."
+                : marked + "The Site Incharge (\(inchargeName)) starts counselling."
+        }
         if canOpenOutcome { return "You will be redirected to the outcome page in \(countdown)s" }
         if canStart { return "Confirm only when counselling is actually starting." }
         let incharge = visit.inchargeStaff?.name?.nilIfBlank ?? "the Site Incharge"

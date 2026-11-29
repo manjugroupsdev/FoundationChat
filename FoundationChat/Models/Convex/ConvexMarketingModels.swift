@@ -170,6 +170,10 @@ struct ScannedSiteVisit: Decodable, Identifiable, Sendable {
     let _id: String
     let status: String?
     let outcome: String?
+    // MMS-278: the client's QR scan (In Time) and the counselling stamps.
+    let qrScannedAt: Int64?
+    let counsellingStartedAt: Int64?
+    let counsellingStoppedAt: Int64?
     let notes: String?
     let scheduledDate: String?
     let scheduledTime: String?
@@ -612,6 +616,11 @@ struct ProposedSiteVisit: Codable, Sendable {
     let travelDeskOnSiteAt: Int64?
     let travelDeskPickedFromSiteAt: Int64?
     let travelDeskEndedAt: Int64?
+    // SV & CP update flow (MMS-278): the client's QR scan moved the SV On Site
+    // (In Time); Start Counselling / the Outcome tap (recording stopped).
+    let qrScannedAt: Int64?
+    let counsellingStartedAt: Int64?
+    let counsellingStoppedAt: Int64?
 
     enum CodingKeys: String, CodingKey {
         case id = "_id"
@@ -622,6 +631,7 @@ struct ProposedSiteVisit: Codable, Sendable {
         case consultingVerifiedByStaffId, pickedFromSiteAt, droppedAt, completedAt
         case travelDeskStartedAt, travelDeskArrivedAt, travelDeskOnSiteAt
         case travelDeskPickedFromSiteAt, travelDeskEndedAt
+        case qrScannedAt, counsellingStartedAt, counsellingStoppedAt
     }
 
     var isMeaningful: Bool {

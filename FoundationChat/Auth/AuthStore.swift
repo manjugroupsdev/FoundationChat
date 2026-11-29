@@ -528,6 +528,10 @@ final class AuthStore {
       group.cancelAll()
     }
     userDefaults.removeObject(forKey: "geotrack.trackingEnabled")
+    // MMS-278/279: a visit recording still running stops; it uploads with this session.
+    if let recording = VisitAudioRecorder.shared.stop() {
+      VisitAudioUploads.shared.enqueue(recording, token: token)
+    }
 
     // Push unregister and the server logout (which frees the single-device
     // login block) run in the background with the token captured now,
@@ -579,6 +583,10 @@ final class AuthStore {
   func expireSession(message: String = "Session expired. Please sign in again.") {
     Task { await GeoTrackBootstrapCoordinator.shared.stopForSessionEnd() }
     userDefaults.removeObject(forKey: "geotrack.trackingEnabled")
+    // MMS-278/279: a visit recording still running stops; it uploads after the next sign-in.
+    if let recording = VisitAudioRecorder.shared.stop() {
+      VisitAudioUploads.shared.enqueue(recording, token: nil)
+    }
     try? tokenStore.clear()
     // Wipe cache-first snapshots so the next user starts clean (Android parity).
     LocalCache.clearAll()

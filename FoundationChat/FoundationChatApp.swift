@@ -114,6 +114,7 @@ struct FoundationChatApp: App {
             }
             .onChange(of: authStore.currentSession?.token) { _, token in
                 Task { await refreshMandatoryUpdate() }
+                VisitAudioUploads.shared.resume(token: token)
                 guard token != nil, let voipToken = ModernDialerVoIPTokenCache.token else { return }
                 Task { await registerModernDialerVoIPToken(voipToken) }
             }
@@ -185,6 +186,8 @@ struct FoundationChatApp: App {
             }
             Task { await flushPendingAttendancePunchesIfSignedIn() }
             Task { await refreshMandatoryUpdate() }
+            // SV counselling / CP meeting recordings still waiting to upload.
+            VisitAudioUploads.shared.resume(token: authStore.currentSession?.token)
 
         default:
             break

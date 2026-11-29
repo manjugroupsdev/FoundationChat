@@ -512,34 +512,29 @@ struct CompleteCpVisitSheet: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
+            // MMS-279 (Android parity): four outcomes for an SV-fixed CP, in this
+            // order (CpOutcomeLabels.svFixedOptions). Site Visit keeps the fixed
+            // date (confirm) or takes a new one (reschedule) in the same form;
+            // Not Interested also covers a cancelled visit; no Follow-up.
+            lockedDecisionButton("Site Visit Confirmed / Rescheduled", icon: "mappin.and.ellipse", tint: Color(hex: 0x0B61CA)) {
+                selectedOutcome = .siteVisit
+                isLockedSvMode = true
+                errorMessage = nil
+            }
             lockedDecisionButton("Converted as Booking", icon: "checkmark.seal", tint: Color(hex: 0x0B61CA)) {
                 selectedOutcome = .booking
                 isLockedSvMode = false
                 prepareBookingOutcome()
                 errorMessage = nil
             }
-            lockedDecisionButton("Site Visit", icon: "mappin.and.ellipse", tint: Color(hex: 0x0B61CA)) {
-                selectedOutcome = .siteVisit
-                isLockedSvMode = true
-                errorMessage = nil
-            }
-            lockedDecisionButton("Follow-up", icon: "calendar.badge.clock", tint: Color(hex: 0x0B61CA)) {
-                selectedOutcome = .postponed
-                isLockedSvMode = false
-                errorMessage = nil
-            }
-            lockedDecisionButton("Client Not Interested", icon: "nosign", tint: Color(hex: 0x0B61CA)) {
+            lockedDecisionButton("Client Not Interested / Cancelled", icon: "nosign", tint: Color(hex: 0x0B61CA)) {
                 selectedOutcome = .notInterested
                 isLockedSvMode = false
                 errorMessage = nil
             }
-            lockedDecisionButton("Reject SV", icon: "xmark.circle", tint: Color(hex: 0xB42318)) {
+            lockedDecisionButton("Rejected", icon: "xmark.circle", tint: Color(hex: 0xB42318)) {
                 errorMessage = nil
                 showRejectReasonSheet = true
-            }
-            lockedDecisionButton("Cancel SV", icon: "xmark.bin", tint: Color(hex: 0xB42318)) {
-                errorMessage = nil
-                showCancelReasonSheet = true
             }
         }
         .padding(18)

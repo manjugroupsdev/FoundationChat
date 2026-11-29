@@ -7,6 +7,8 @@ struct SiteVisitOutcomeSheet: View {
     let locksOutcome: Bool
     let initialClientName: String?
     let initialClientPhone: String?
+    /// MMS-278: the AI suggestion from the counselling recording (pre-fills the booking questions).
+    let aiSuggestion: SvAiSuggestion?
     let onCompleted: () -> Void
 
     @Environment(AuthStore.self) private var authStore
@@ -41,6 +43,15 @@ struct SiteVisitOutcomeSheet: View {
 
     @State private var isSaving = false
     @State private var errorMessage: String?
+    // MMS-278 booking questions, saved before the booking form opens.
+    @State private var showBookingQuestions = false
+    @State private var answersDraft = SvOutcomeAnswersRules.Draft()
+    @State private var answersSaved = false
+    // MMS-279 Not Booking remarks "Record" (Airix: Tamil / Tanglish / English).
+    @State private var dictation = LiveDictationSession()
+    @State private var dictationField: String?
+    @State private var dictationConnecting = false
+    @State private var dictationBase = ""
 
     private let titleOptions = ["Mr", "Mrs", "Ms", "Dr", "Prof"]
     private let nationalityOptions = ["Indian", "NRI", "Foreign National"]
@@ -59,6 +70,7 @@ struct SiteVisitOutcomeSheet: View {
         locksOutcome: Bool = false,
         initialClientName: String? = nil,
         initialClientPhone: String? = nil,
+        aiSuggestion: SvAiSuggestion? = nil,
         onCompleted: @escaping () -> Void
     ) {
         self.siteVisitId = siteVisitId
@@ -66,6 +78,7 @@ struct SiteVisitOutcomeSheet: View {
         self.locksOutcome = locksOutcome
         self.initialClientName = initialClientName
         self.initialClientPhone = initialClientPhone
+        self.aiSuggestion = aiSuggestion
         self.onCompleted = onCompleted
         // Nothing pre-selected unless an explicit initial outcome is passed in
         // (e.g. the list view's locked quick-outcome buttons). Matches Android.
@@ -135,7 +148,20 @@ struct SiteVisitOutcomeSheet: View {
             .task {
                 guard selectedOutcome == .booking else { return }
                 await Task.yield()
-                showFullBookingForm = true
+                openBooking()
+            }
+            .onDisappear { dictation.cancel() }
+            .sheet(isPresented: $showBookingQuestions) {
+                SvOutcomeQuestionsView(
+                    outcome: SvOutcomeAnswersRules.outcomeBooking,
+                    draft: $answersDraft,
+                    aiNote: aiSuggestion?.suggestedOutcome == SvOutcomeAnswersRules.outcomeBooking
+                        ? "✨ AI pre-filled these answers from the counselling recording. Please check them."
+                        : nil
+                ) { draft in
+                    await saveBookingAnswers(draft)
+                }
+                .appLibraryNativeSheet([.large])
             }
             .sheet(isPresented: $showProjectPicker) { projectPickerSheet }
             .sheet(isPresented: $showUnitPicker) { unitPickerSheet }
@@ -175,6 +201,7 @@ struct SiteVisitOutcomeSheet: View {
                     ),
                     onCreated: { _ in
                         showFullBookingForm = false
+                        finishCounsellingRecording()
                         onCompleted()
                         dismiss()
                     }
@@ -233,7 +260,7 @@ struct SiteVisitOutcomeSheet: View {
         guard locksOutcome, let selectedOutcome else { return "Outcome Information" }
         switch selectedOutcome {
         case .booking: return "Converted as Booking"
-        case .followUp: return "Booking Follow Up"
+        case .followUp: return "Not Booking"
         case .notInterested: return "Client Not Interested"
         case .other: return "Other outcome"
         }
@@ -243,7 +270,7 @@ struct SiteVisitOutcomeSheet: View {
         guard locksOutcome, let selectedOutcome else { return "Information about Client Details" }
         switch selectedOutcome {
         case .booking: return "Booking form"
-        case .followUp: return "Follow-up date and the reasons"
+        case .followUp: return "The reasons the client is not booking"
         case .notInterested: return "Not interested reason"
         case .other: return "Add remarks to explain why this visit is being closed."
         }
@@ -258,12 +285,12 @@ struct SiteVisitOutcomeSheet: View {
 
     private var outcomeChipRow: some View {
         HStack(spacing: 0) {
-            ForEach(Array(SiteVisitOutcome.allCases.enumerated()), id: \.element.id) { index, outcome in
+            ForEach(Array(SiteVisitOutcome.choices.enumerated()), id: \.element.id) { index, outcome in
                 Button {
                     guard !locksOutcome || outcome == selectedOutcome else { return }
                     selectedOutcome = outcome
                     errorMessage = nil
-                    if outcome == .booking { showFullBookingForm = true }
+                    if outcome == .booking { openBooking() }
                 } label: {
                     SiteVisitOutcomeTabView(outcome: outcome, isSelected: selectedOutcome == outcome)
                         .frame(maxWidth: .infinity)
@@ -272,7 +299,7 @@ struct SiteVisitOutcomeSheet: View {
                 .buttonStyle(.plain)
                 .disabled(locksOutcome && outcome != selectedOutcome)
 
-                if index < SiteVisitOutcome.allCases.count - 1 {
+                if index < SiteVisitOutcome.choices.count - 1 {
                     Rectangle()
                         .fill(Color.appSeparator)
                         .frame(width: 1, height: 28)
@@ -284,7 +311,7 @@ struct SiteVisitOutcomeSheet: View {
 
     private var fullBookingLaunchSection: some View {
         Button {
-            showFullBookingForm = true
+            openBooking()
         } label: {
             Label("Open Booking Form", systemImage: "doc.text.fill")
                 .font(.system(size: 14, weight: .semibold))
@@ -541,6 +568,17 @@ struct SiteVisitOutcomeSheet: View {
         case "location":
             SvFollowUpLocationField(draft: $followUpDraft)
                 .environment(authStore)
+            // MMS-279: optional typed reason for the location.
+            SiteVisitOutcomeTextField(
+                "Location reason (optional)",
+                text: Binding(
+                    get: { followUpDraft.locationReason },
+                    set: { followUpDraft.locationReason = String($0.prefix(SvFollowUpRules.locationReasonMax)) }
+                ),
+                placeholder: "e.g. Client wants a plot near Tambaram",
+                icon: "text.bubble",
+                axis: .vertical
+            )
         case "distance":
             SiteVisitOutcomeTextField("Expected distance (km) *", text: digitsBinding(\.distanceKm, decimal: true), placeholder: "e.g. 15", icon: "location", keyboard: .decimalPad)
         case "budget":
@@ -572,19 +610,20 @@ struct SiteVisitOutcomeSheet: View {
                 SiteVisitOutcomePicker("Budget *", value: budgetBinding(\.plotBudget), placeholder: "Choose a budget", icon: "indianrupeesign", options: SvFollowUpRules.budgets.map(\.label))
             }
         case "misguided_visit":
-            followUpRemarks(text: $followUpDraft.misguidedRemarks)
+            followUpRemarks(text: $followUpDraft.misguidedRemarks, field: "misguided_visit")
         case "hospitality_service":
-            followUpRemarks(text: $followUpDraft.hospitalityRemarks)
+            followUpRemarks(text: $followUpDraft.hospitalityRemarks, field: "hospitality_service")
         default:
             EmptyView()
         }
     }
 
-    private func followUpRemarks(text: Binding<String>) -> some View {
+    private func followUpRemarks(text: Binding<String>, field: String) -> some View {
         let length = SvFollowUpRules.normalizeRemarks(text.wrappedValue).count
         let problem = text.wrappedValue.isEmpty ? nil : SvFollowUpRules.remarksProblem(text.wrappedValue)
         return VStack(alignment: .leading, spacing: 4) {
             SiteVisitOutcomeTextField("Remarks *", text: text, placeholder: "What happened? 250 to 500 characters.", icon: "doc", axis: .vertical)
+            recordButton(text: text, field: field)
             HStack {
                 Text(problem ?? "Looks good.")
                     .foregroundStyle(problem == nil ? Color.appTertiaryText : Color.red)
@@ -1009,6 +1048,7 @@ struct SiteVisitOutcomeSheet: View {
                     return
                 }
                 try await saveOutcome(token: token, outcome: outcome)
+                Floater.shared.success("Not Booking saved. A follow-up CP is created for the Site Incharge.")
             case .notInterested:
                 guard !selectedNotInterestedReasons.isEmpty else {
                     errorMessage = "Select at least one reason"
@@ -1022,10 +1062,19 @@ struct SiteVisitOutcomeSheet: View {
                 }
                 try await saveOutcome(token: token, outcome: outcome)
             }
+            finishCounsellingRecording()
             onCompleted()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// The outcome is saved: this SV's counselling recording (if this phone
+    /// still has it running) stops and uploads, as on Android.
+    private func finishCounsellingRecording() {
+        if let recording = VisitAudioRecorder.shared.stop(key: VisitAudioRecorder.svKey(siteVisitId)) {
+            VisitAudioUploads.shared.enqueue(recording, token: authStore.currentSession?.token)
         }
     }
 
@@ -1153,6 +1202,148 @@ struct SiteVisitOutcomeSheet: View {
     private func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
+
+    // MARK: - MMS-278 booking questions
+
+    /// Booking: the outcome questions first (AI pre-filled), then the booking
+    /// form. A server without the SV & CP update flow goes straight to the form.
+    private func openBooking() {
+        if answersSaved {
+            showFullBookingForm = true
+            return
+        }
+        Task {
+            guard await SvFlowSupport.isSupported(token: authStore.currentSession?.token) else {
+                answersSaved = true
+                showFullBookingForm = true
+                return
+            }
+            showBookingQuestionsPrefilled()
+        }
+    }
+
+    private func showBookingQuestionsPrefilled() {
+        if let ai = aiSuggestion {
+            answersDraft = SvOutcomeAnswersRules.prefilled(
+                answersDraft,
+                incomeRange: ai.incomeRange,
+                budgetPreferred: ai.budgetPreferred,
+                repaymentMode: ai.repaymentMode,
+                propertyType: ai.propertyType,
+                summary: ai.summary,
+                bookingReasons: ai.bookingReasons
+            )
+        }
+        showBookingQuestions = true
+    }
+
+    private func saveBookingAnswers(_ draft: SvOutcomeAnswersRules.Draft) async -> String? {
+        guard let token = authStore.currentSession?.token else { return "Sign in again to continue." }
+        let outcome = SvOutcomeAnswersRules.outcomeBooking
+        do {
+            try await MarketingConvexAPIService.saveSiteVisitOutcomeAnswers(
+                token: token,
+                request: SiteVisitOutcomeAnswersRequest(
+                    id: siteVisitId,
+                    outcome: outcome,
+                    outcomeAnswers: SvOutcomeAnswersRules.payload(outcome: outcome, draft: draft)
+                )
+            )
+            answersSaved = true
+            showBookingQuestions = false
+            // Let the questions sheet close before the booking form covers the screen.
+            try? await Task.sleep(for: .milliseconds(400))
+            showFullBookingForm = true
+            return nil
+        } catch where MarketingConvexAPIService.isRouteMissing(error) {
+            // An older server has no outcome questions: open the booking form as before.
+            answersSaved = true
+            showBookingQuestions = false
+            try? await Task.sleep(for: .milliseconds(400))
+            showFullBookingForm = true
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    // MARK: - MMS-279 Not Booking remarks "Record"
+
+    /// Record / Stop under a remarks field: Airix writes what the staff says
+    /// (Tamil, Tanglish or English) into the field as they talk.
+    private func recordButton(text: Binding<String>, field: String) -> some View {
+        let active = dictationField == field
+        let title: String = {
+            guard active else { return "Record" }
+            return dictationConnecting ? "Connecting…" : "Stop"
+        }()
+        return Button {
+            if active {
+                stopDictation()
+            } else {
+                Task { await startDictation(text: text, field: field) }
+            }
+        } label: {
+            Label(title, systemImage: active && !dictationConnecting ? "stop.circle.fill" : "mic.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .background((active ? Color(hex: 0xD92D20) : Color(hex: 0x0B61CA)).opacity(0.10), in: Capsule())
+                .foregroundStyle(active ? Color(hex: 0xD92D20) : Color(hex: 0x0B61CA))
+        }
+        .buttonStyle(.plain)
+        .disabled(dictationField != nil && !active)
+    }
+
+    private func startDictation(text: Binding<String>, field: String) async {
+        guard dictationField == nil, let token = authStore.currentSession?.token else { return }
+        guard await VisitAudioRecorder.requestMicPermission() else {
+            Floater.shared.warning("Allow the microphone to use Record.")
+            return
+        }
+        dictationField = field
+        dictationConnecting = true
+        dictationBase = text.wrappedValue
+        let url = await withTaskGroup(of: URL?.self) { group in
+            group.addTask { try? await MarketingConvexAPIService.createSiteVisitDictationSession(token: token, id: siteVisitId) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(8))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        guard dictationField == field else { return }
+        guard let url else {
+            dictationField = nil
+            dictationConnecting = false
+            Floater.shared.info("Record is not available right now. Use the keyboard's microphone to dictate.")
+            return
+        }
+        let base = dictationBase
+        let started = dictation.start(
+            url: url,
+            onText: { spoken in
+                guard dictationField == field else { return }
+                dictationConnecting = false
+                text.wrappedValue = DictationTranscript.appending(spoken, to: base, limit: SvFollowUpRules.remarksMax)
+            },
+            onFinished: { error in
+                if dictationField == field {
+                    dictationField = nil
+                    dictationConnecting = false
+                }
+                if let error { Floater.shared.error(error) }
+            }
+        )
+        if started { dictationConnecting = false }
+    }
+
+    private func stopDictation() {
+        dictation.stop()
+        dictationConnecting = false
+    }
 }
 
 private enum SiteVisitOutcome: String, CaseIterable, Identifiable {
@@ -1166,11 +1357,14 @@ private enum SiteVisitOutcome: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .booking: return "Booking"
-        case .followUp: return "Booking Follow Up"
+        case .followUp: return "Not Booking"
         case .notInterested: return "Not Interested"
         case .other: return "Others"
         }
     }
+
+    /// MMS-278: the SV outcome is only Booking or Not Booking.
+    static let choices: [SiteVisitOutcome] = [.booking, .followUp]
 
     var icon: String {
         switch self {

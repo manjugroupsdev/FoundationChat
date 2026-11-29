@@ -1311,6 +1311,17 @@ private struct SiteVisitOverviewSheet: View {
     @State private var staffDirectory: [ConvexStaffListItem] = []
     @State private var projectDirectory: [MarketingProject] = []
     @State private var isLoadingDetail = false
+    /// MMS-278: the outcome area waits for the visit to load (no guessed buttons).
+    @State private var detailLoaded = false
+    @State private var detailLoadFailed = false
+    /// Start Counselling → Outcome (stops the recording) → Booking / Not Booking.
+    @State private var counselling: SvCounsellingController
+
+    init(visit: ConvexSiteVisit, onChanged: @escaping () -> Void) {
+        self.visit = visit
+        self.onChanged = onChanged
+        _counselling = State(initialValue: SvCounsellingController(siteVisitId: visit.id))
+    }
 
     var body: some View {
         ScrollView {
@@ -1372,26 +1383,8 @@ private struct SiteVisitOverviewSheet: View {
                     .tint(Color(hex: 0xD97706))
                 }
 
-                if canCancelVisit {
-                    Button(role: .destructive) {
-                        showCancelVisit = true
-                    } label: {
-                        Label("Cancel Site Visit", systemImage: "xmark.circle.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    .tint(Color(hex: 0xD92D20))
-                    // Client already on site (or later): shown, but can't cancel.
-                    .disabled(isClientOnSiteOrLater)
-                    if isClientOnSiteOrLater {
-                        Text("The client is already on site, so this site visit can't be cancelled.")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.appSecondaryText)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+                // MMS-278: no Cancel visit on the SV page; the outcome is only
+                // Booking or Not Booking.
 
                 outcomeButtons
                     .padding(.top, 4)
@@ -1408,7 +1401,8 @@ private struct SiteVisitOverviewSheet: View {
                 initialOutcome: outcome.rawValue,
                 locksOutcome: true,
                 initialClientName: clientName,
-                initialClientPhone: clientPhone
+                initialClientPhone: clientPhone,
+                aiSuggestion: counselling.aiSuggestion
             ) {
                 onChanged()
                 dismiss()
@@ -1675,15 +1669,42 @@ private struct SiteVisitOverviewSheet: View {
 
             if isVisitClosed {
                 recordedOutcomeCard
+            } else if !detailLoaded {
+                // MMS-278: "Loading…" until the visit loads, not the list row's guess.
+                if detailLoadFailed {
+                    Button {
+                        detailLoadFailed = false
+                        Task { await loadEnrichedDetail() }
+                    } label: {
+                        Text("Couldn't load this visit. Tap to try again.")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(hex: 0x0B61CA))
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Loading…")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                }
             } else {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                    outcomeButton("Converted as Booking", icon: "briefcase.fill", tint: Color(hex: 0x16A34A), outcome: .booking)
-                    outcomeButton("Client Not Interested", icon: "hand.thumbsdown.fill", tint: Color(hex: 0xDC2626), outcome: .notInterested)
-                    outcomeButton("Booking Follow Up", icon: "calendar.badge.clock", tint: Color(hex: 0xD97706), outcome: .followUp)
-                    outcomeButton("Others", icon: "ellipsis.circle.fill", tint: Color.appSecondaryText, outcome: .other)
+                // After the QR scan: Start Counselling → Outcome → Booking / Not Booking.
+                SvCounsellingGateView(
+                    controller: counselling,
+                    step: counsellingStep,
+                    isSiteIncharge: isSiteInchargeHere,
+                    token: authStore.currentSession?.token
+                ) { outcome in
+                    selectedOutcome = outcome == SiteVisitOverviewOutcome.booking.rawValue ? .booking : .followUp
                 }
 
-                if !isOutcomeEnabled {
+                if counsellingStep == .none {
                     Label("Scan the client QR and start counselling to record the outcome.", systemImage: "qrcode")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -1828,8 +1849,23 @@ private struct SiteVisitOverviewSheet: View {
         if let refreshedDetail = await fetchDetailWithTimeout(token: token) {
             detail = refreshedDetail
             LocalCache.put(detailCacheKey, refreshedDetail)
+            detailLoaded = true
         }
         isLoadingDetail = false
+        if !detailLoaded {
+            // Offline: fall back to the cached visit rather than spin forever.
+            detailLoaded = detail != nil
+            detailLoadFailed = detail == nil
+        }
+        counselling.sync(
+            startedAt: detail?.proposedSiteVisit?.counsellingStartedAt,
+            stoppedAt: detail?.proposedSiteVisit?.counsellingStoppedAt
+        )
+        // The outcome was saved (maybe on another phone or the web) while this
+        // phone still records the session: stop and upload it.
+        if isVisitClosed, counselling.recordingHere {
+            counselling.finishRecording(token: token)
+        }
 
         // Directory lookups are fallbacks only. They must never hold the detail
         // sheet's loading state open after the visit payload has arrived.
@@ -2184,10 +2220,32 @@ private struct SiteVisitOverviewSheet: View {
         // Locked until the detail has loaded (or if it failed), so a refused
         // outcome form can't be opened from the merged list status.
         guard let status = serverSiteVisitStatus else { return false }
+        // MMS-278: a QR-scanned On Site SV takes the outcome too.
+        if isQrScannedIn { return true }
         return [
             "consulting", "on_counselling", "picked_from_site", "dropped",
             "completed", "complete", "done", "closed"
         ].contains(status.normalizedSiteVisitValue)
+    }
+
+    /// The client's QR scan moved the SV On Site (MMS-278 counselling flow).
+    private var isQrScannedIn: Bool {
+        SvCounsellingGate.isQrScannedIn(
+            qrScannedAt: detail?.proposedSiteVisit?.qrScannedAt,
+            status: serverSiteVisitStatus
+        )
+    }
+
+    private var counsellingStep: SvCounsellingGate.Step {
+        counselling.step(outcomeOpen: isOutcomeEnabled || isFleetOutcomePending, qrScannedIn: isQrScannedIn)
+    }
+
+    /// Start Counselling / Outcome belong to this SV's Site Incharge (admin as backup).
+    private var isSiteInchargeHere: Bool {
+        if authStore.isAdmin { return true }
+        guard let me = authStore.currentSession?.user.staffId ?? authStore.currentSession?.user._id,
+              let incharge = detail?.proposedSiteVisit?.inchargeStaffId?.nilIfBlank else { return false }
+        return me == incharge
     }
 
     private var isFleetOutcomePending: Bool {
@@ -2254,7 +2312,7 @@ private struct SiteVisitOverviewSheet: View {
         case "not_interested":
             return ("Client Not Interested", Color(hex: 0xB42318))
         case "follow_up", "followup", "postponed":
-            return ("Booking Follow Up", Color(hex: 0xB54708))
+            return ("Not Booking", Color(hex: 0xB54708))
         case "cancelled", "canceled":
             return ("Site Visit Cancelled", Color.appSecondaryText)
         case "no_show":
