@@ -244,6 +244,7 @@ struct MyWorkCallButton: View {
 }
 
 /// Labeled native action on the customer screen (eb1ecc5); eligibility stays with its caller.
+/// Secondary (outline) beside the primary Call, same height as it (MMS-329).
 struct MyWorkOutcomeButton: View {
     let action: () -> Void
 
@@ -251,7 +252,7 @@ struct MyWorkOutcomeButton: View {
         Button(action: action) {
             Label("Save outcome", systemImage: "square.and.pencil")
         }
-        .buttonStyle(.mconnect(.primary, size: .medium))
+        .buttonStyle(.mconnect(.secondary, size: .large))
     }
 }
 

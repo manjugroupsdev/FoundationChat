@@ -110,21 +110,19 @@ struct MyWorkLeadView: View {
 
     private func sectionNavigation(_ data: LeadTimelineData, store: MyWorkLeadStore) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            // Web-style section pills (MMS-329): filled brand pill = selected, outlined = the rest.
+            HStack(spacing: 8) {
                 ForEach(LeadWorkspaceSection.allCases) { section in
-                    Button {
+                    MyWorkChoicePill(
+                        title: section == .calls ? "Calls (\(data.totalCalls))" : section.rawValue,
+                        isActive: store.section == section
+                    ) {
                         store.selectSection(section)
-                    } label: {
-                        Text(section == .calls ? "Calls (\(data.totalCalls))" : section.rawValue)
-                            .font(.subheadline.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 12).frame(minHeight: 48)
-                            .foregroundStyle(store.section == section ? MconnectButtonStyle.primaryColor : Color.appSecondaryText)
-                            .background(store.section == section ? MconnectButtonStyle.primaryColor.opacity(0.10) : .clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }.buttonStyle(.plain)
-                        .accessibilityAddTraits(store.section == section ? .isSelected : [])
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
+            .padding(.vertical, 2)
         }.accessibilityLabel("Customer sections")
     }
 
@@ -217,14 +215,15 @@ struct MyWorkLeadView: View {
             let canCall = MyWorkLeadFormat.canCall(lead, item: item)
             let target = outcomeTarget
             if canCall || target != nil {
-                HStack(spacing: 40) {
+                // Full-width primary Call (Mconnect button system, brand colour);
+                // Save outcome sits beside it as the secondary action (MMS-329).
+                HStack(spacing: 12) {
                     if canCall {
-                        VStack(spacing: 6) {
-                            MyWorkCallButton(size: 64, accessibilityName: name) { call() }
-                            Text("Call")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(Color.appSecondaryText)
+                        Button { call() } label: {
+                            MconnectButtonLabel("Call", systemImage: "phone.fill")
                         }
+                        .buttonStyle(.mconnect(.primary, size: .large))
+                        .accessibilityLabel("Call \(name)")
                     }
                     if let target {
                         MyWorkOutcomeButton { outcomeRequest = OutcomeSheetRequest(target: target) }
