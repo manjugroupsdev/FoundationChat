@@ -555,8 +555,14 @@ private struct AppLibrarySection: Identifiable {
             canAny(["telecaller.externalLeads.viewOwn", "telecaller.externalLeads.viewAll"])
                 ? .init(title: "Leads", icon: "AppLibraryIconAppsLeads", destination: .leads)
                 : nil,
+            // The dialer lives inside My Work now (keypad + Call). A separate Dialer
+            // item stays only for staff with dialer rights who can't open My Work.
             canAny(["telecaller.dashboard", "telecaller.calls"])
+                && !MyWorkReadContract.canOpen(effectiveAdmin: authStore.isAdmin || isSuperAdmin, permissions: authStore.iamPermissions)
                 ? .init(title: "Dialer", icon: "AppLibraryIconAppsLeads", destination: .dialer)
+                : nil,
+            MyWorkReadContract.canOpen(effectiveAdmin: authStore.isAdmin || isSuperAdmin, permissions: authStore.iamPermissions)
+                ? .init(title: "My Work", icon: "AppLibraryIconAppsLeads", destination: .myWork)
                 : nil,
             canAny(["projects.view"])
                 ? .init(title: "Inventory", icon: "AppLibraryIconAppsFieldVisits", destination: .inventory)
@@ -862,6 +868,7 @@ private enum AppLibraryDestination: String {
     case svApprovals
     case leads
     case dialer
+    case myWork
     case inventory
     case bookings
     case layoutMaps
@@ -910,6 +917,8 @@ private enum AppLibraryDestination: String {
                 MyLeadsView()
             case .dialer:
                 DialerView()
+            case .myWork:
+                MyWorkView()
             case .inventory:
                 InventoryProjectsListView()
             case .bookings:

@@ -2514,6 +2514,15 @@ private struct CreateSiteVisitSheet: View {
     }
 
     let onCreated: () -> Void
+    /// MMS-328 (additive): My Work's SV outcome takes back the created visit
+    /// (or GM handoff); called just before `onCreated`. Nil everywhere else.
+    var onCreatedVisit: ((CreateSiteVisitResponse) -> Void)? = nil
+
+    init(onCreated: @escaping () -> Void, onCreatedVisit: ((CreateSiteVisitResponse) -> Void)? = nil) {
+        self.onCreated = onCreated
+        self.onCreatedVisit = onCreatedVisit
+    }
+
     @State private var requestId = UUID().uuidString
     @State private var requestFingerprint: Data?
     @State private var previousPhone = ""
@@ -2871,6 +2880,7 @@ private struct CreateSiteVisitSheet: View {
             try validateCreatedVisit(response, routing: request.routing)
             requestId = UUID().uuidString
             requestFingerprint = nil
+            onCreatedVisit?(response)
             onCreated()
             dismiss()
         } catch {
@@ -2970,5 +2980,16 @@ private struct CreateSiteVisitSheet: View {
             .replacingOccurrences(of: "Uncaught Error: ", with: "")
             .split(separator: "\n").first.map(String.init) ?? ""
         return message.isEmpty ? "Couldn't schedule site visit. Please try again." : message
+    }
+}
+
+/// MMS-328 (additive): the unchanged create-site-visit sheet for My Work's SV
+/// outcome, reporting the created visit (or GM handoff) back.
+struct MyWorkCreateSiteVisitScreen: View {
+    let onCreated: () -> Void
+    let onCreatedVisit: (CreateSiteVisitResponse) -> Void
+
+    var body: some View {
+        CreateSiteVisitSheet(onCreated: onCreated, onCreatedVisit: onCreatedVisit)
     }
 }

@@ -2289,6 +2289,20 @@ private struct CreateCpVisitSheet: View {
     let onCreated: () -> Void
     /// "CP visit already exists" → Open visit (only for the staff member's own visit).
     var onOpenExisting: (String) -> Void = { _ in }
+    /// MMS-328 (additive): My Work's CP outcome takes back the created CP
+    /// visit id; called just before `onCreated` on a confirmed create. Nil
+    /// everywhere else.
+    var onCreatedVisit: ((String) -> Void)? = nil
+
+    init(
+        onCreated: @escaping () -> Void,
+        onOpenExisting: @escaping (String) -> Void = { _ in },
+        onCreatedVisit: ((String) -> Void)? = nil
+    ) {
+        self.onCreated = onCreated
+        self.onOpenExisting = onOpenExisting
+        self.onCreatedVisit = onCreatedVisit
+    }
 
     @State private var sameDayVisitId: String?
     @State private var sameDayVisitIsMine = false
@@ -3888,6 +3902,7 @@ private struct CreateCpVisitSheet: View {
             }
             createRequestId = UUID().uuidString.lowercased()
             createRequestFingerprint = nil
+            onCreatedVisit?(createdId)
             onCreated()
         } catch MarketingAPIError.newClientAlreadyExists(let client, _) {
             applyExistingClient(client, phone: normalizedPhone)
@@ -4713,5 +4728,17 @@ private enum CpVisitCreateType: String, CaseIterable, Identifiable {
         case .otherCp: return "Miscellaneous client work"
         case .jointCp: return "Two staff, senior records outcome"
         }
+    }
+}
+
+/// MMS-328 (additive): the unchanged create-CP-visit sheet for My Work's CP
+/// outcome, reporting the created CP visit id back.
+struct MyWorkCreateCpVisitScreen: View {
+    let onCreated: () -> Void
+    let onOpenExisting: (String) -> Void
+    let onCreatedVisit: (String) -> Void
+
+    var body: some View {
+        CreateCpVisitSheet(onCreated: onCreated, onOpenExisting: onOpenExisting, onCreatedVisit: onCreatedVisit)
     }
 }

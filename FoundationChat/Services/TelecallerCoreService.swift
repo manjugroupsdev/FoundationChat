@@ -10,13 +10,28 @@ import Foundation
 actor TelecallerCoreService {
     static let shared = TelecallerCoreService()
 
+    @MainActor static func myWorkReadSource(currentActor: @escaping () -> MyWorkReadActor?, admission: MyWorkReadAdmission? = nil) -> MyWorkReadSource {
+        MyWorkReadSource(currentActor: currentActor, admission: admission) { session, name, data in
+            do { return try await shared.call(session: session, namespace: "mywork", apiName: name, data: data) }
+            catch let failure as CoreError {
+                switch failure {
+                case .request(let message, let status, let code, let retryAfter):
+                    throw MyWorkReadFailure.from(status: status, code: code, message: message, retryAfter: retryAfter, now: Date())
+                case .message(let message):
+                    throw MyWorkReadFailure.from(status: nil, code: nil, message: message, retryAfter: nil, now: Date())
+                }
+            }
+        }
+    }
+
     private let coreURL = URL(string: "https://api-telecaller.theairix.com/api")!
     private var cachedToken: (session: String, jwt: String, expiresAt: Date)?
 
     enum CoreError: LocalizedError {
         case message(String)
+        case request(String, Int, String?, String?)
         var errorDescription: String? {
-            switch self { case .message(let text): return text }
+            switch self { case .message(let text), .request(let text, _, _, _): return text }
         }
     }
 
@@ -39,10 +54,10 @@ actor TelecallerCoreService {
         request.httpMethod = "POST"
         request.setValue("Bearer \(session)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 20
-        let (data, _) = try await IssueReporter.data(for: request)
+        let (data, response) = try await IssueReporter.data(for: request)
         let decoded = try? JSONDecoder().decode(ExchangeResponse.self, from: data)
         guard decoded?.success == true, let token = decoded?.accessToken, !token.isEmpty else {
-            throw CoreError.message(decoded?.error ?? "Couldn't sign in to Insights")
+            throw CoreError.request(decoded?.error ?? "Couldn't sign in to Insights", (response as? HTTPURLResponse)?.statusCode ?? 0, nil, (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
         }
         let ttl = max(decoded?.expiresIn ?? 300, 30)
         cachedToken = (session, token, Date().addingTimeInterval(ttl))
@@ -54,7 +69,15 @@ actor TelecallerCoreService {
         try await attempt(session: session, namespace: namespace, apiName: apiName, data: data, refresh: false)
     }
 
-    private func attempt(session: String, namespace: String, apiName: String, data: [String: Any], refresh: Bool) async throws -> Data {
+    /// MMS-328 My Work (additive): the same call, but returns core's whole
+    /// reply body so the caller reads `data` itself. My Work / outcome replies
+    /// can be an object, an array, a bare id string or null (or no `data` at
+    /// all), which `call` cannot re-serialize.
+    func callEnvelope(session: String, namespace: String, apiName: String, data: [String: Any]) async throws -> Data {
+        try await attempt(session: session, namespace: namespace, apiName: apiName, data: data, refresh: false, wholeBody: true)
+    }
+
+    private func attempt(session: String, namespace: String, apiName: String, data: [String: Any], refresh: Bool, wholeBody: Bool = false) async throws -> Data {
         let auth = try await jwt(session: session, refresh: refresh)
         var request = URLRequest(url: coreURL)
         request.httpMethod = "POST"
@@ -68,11 +91,17 @@ actor TelecallerCoreService {
         let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
         let message = envelope?["message"] as? String
         if (code == 401 || message == "unauthorized") && !refresh {
-            return try await attempt(session: session, namespace: namespace, apiName: apiName, data: data, refresh: true)
+            return try await attempt(session: session, namespace: namespace, apiName: apiName, data: data, refresh: true, wholeBody: wholeBody)
+        }
+        if wholeBody {
+            guard (200..<300).contains(code), envelope?["status"] as? String != "error", envelope != nil else {
+                throw CoreError.request(message ?? "Insights is unavailable (\(code))", code, envelope?["code"] as? String, (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
+            }
+            return body
         }
         guard (200..<300).contains(code), envelope?["status"] as? String != "error",
               let payload = envelope?["data"] else {
-            throw CoreError.message(message ?? "Insights is unavailable (\(code))")
+            throw CoreError.request(message ?? "Insights is unavailable (\(code))", code, envelope?["code"] as? String, (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"))
         }
         return try JSONSerialization.data(withJSONObject: payload)
     }

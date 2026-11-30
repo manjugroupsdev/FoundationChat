@@ -14,6 +14,12 @@ struct DialerView: View {
     /// Cached Modern Dialer mapping; `nil` until fetched, drives routing.
     @State private var dialerConfig: MobileDialerConfig?
 
+    /// MMS-328 (additive): My Work opens the dialer with the customer's number
+    /// filled in; the agent still presses Call. `DialerView()` is unchanged.
+    init(initialNumber: String = "") {
+        _dialed = State(initialValue: initialNumber)
+    }
+
     private let keys: [[DialerKey]] = [
         [.digit("1"), .digit("2", subtitle: "ABC"), .digit("3", subtitle: "DEF")],
         [.digit("4", subtitle: "GHI"), .digit("5", subtitle: "JKL"), .digit("6", subtitle: "MNO")],
