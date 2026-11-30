@@ -27,6 +27,7 @@ run MobileTelemetryPolicyTests FoundationChat/Services/MobileTelemetryPolicy.swi
 run MobileTelemetryTransportTests FoundationChat/Services/MobileTelemetryTransport.swift FoundationChat/Services/MobileTelemetryPolicy.swift FoundationChat/Services/MobilePostHogConfig.swift
 run AttendanceFailureTests FoundationChat/Services/AttendanceFailure.swift
 run AttendanceSessionRulesTests FoundationChat/Services/AttendanceSessionRules.swift
+run PermissionLimitMessageTests FoundationChat/Services/PermissionLimitMessage.swift
 # HRApplicationSupport/shift tests depend on app-only HR/Floater types; those
 # sources are checked in the full SDK build, not replaced with test stubs here.
 run LoanDocumentUploadPolicyTests FoundationChat/Services/LoanDocumentUploadPolicy.swift

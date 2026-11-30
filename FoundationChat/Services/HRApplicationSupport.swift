@@ -94,7 +94,7 @@ enum HRApplicationSupport {
         if text.range(of: gateway, options: .regularExpression) != nil { return nil }
         // Convex describing its own limits ("… upgrade to Convex Pro") is not a reason for staff.
         if FloaterText.isInfrastructureText(text) { return nil }
-        return text
+        return PermissionLimitMessage.rewrite(text) ?? text
     }
 
     /// The reply never said what happened (timeout, or a 5xx with no reason):

@@ -3,6 +3,12 @@ import Foundation
 @main
 struct HRApplicationSupportTests {
     static func main() {
+        let rawLimit = "Monthly permission limit (4 hours) exceeded. You have used 3.0833333333333333h of 4h. Please apply for leave instead."
+        let expectedLimit = "This request exceeds your monthly permission limit. Used: 3 hr 5 min of 4 hr. Remaining: 55 min. Choose a shorter duration or apply for leave."
+        precondition(HRApplicationSupport.clean(rawLimit) == expectedLimit)
+        let wrappedLimit = try! JSONSerialization.data(withJSONObject: ["success": false, "error": "Uncaught Error: \(rawLimit)\n    at handler"])
+        precondition(HRApplicationSupport.responseMessage(wrappedLimit) == expectedLimit)
+        precondition(HRApplicationSupport.clean(expectedLimit) == expectedLimit)
         let zone = TimeZone(secondsFromGMT: 19800)!
         let date = ISO8601DateFormatter().date(from: "2026-10-28T04:00:00Z")!
         precondition(HRApplicationSupport.apiDate(date, timeZone: zone) == "2026-10-28")
@@ -39,6 +45,6 @@ struct HRApplicationSupportTests {
         precondition(!HRApplicationSupport.isAmbiguous(Failure(errorDescription: "Weekly limit")))
         precondition(!HRApplicationSupport.isAmbiguous(Failure(errorDescription: "Request failed (400)")))
         precondition(HRApplicationSupport.submissionMessage(Failure(errorDescription: "Request failed (502)"), application: "Permission").hasPrefix("Permission service"))
-        print("HRApplicationSupport: 23 assertions passed")
+        print("HRApplicationSupport checks passed")
     }
 }
