@@ -202,6 +202,38 @@ nonisolated enum SvCounsellingGate {
     }
 }
 
+// MARK: - SV status stepper (Android SiteVisitOverviewFragment parity)
+
+/// The SV detail stepper of the new flow. Cab: Scheduled · Assigned · Reached CP
+/// · Picked From CP · On Site · Done. Own vehicle: Scheduled · On Site · Done.
+/// The return trip (picked from site / dropped) and Consulting stay on the Fleet
+/// screen only. Done once the outcome exists; On Site once the client's QR was
+/// scanned (or an older SV is in a later status); otherwise at most Picked From
+/// CP, because the driver reaching the site is a Fleet milestone, not the SV's.
+nonisolated enum SvStatusStepper {
+    static let cabTitles = ["SCHEDULED", "ASSIGNED", "REACHED CP", "PICKED FROM CP", "ON SITE", "DONE"]
+    static let ownVehicleTitles = ["SCHEDULED", "ON SITE", "DONE"]
+
+    /// Statuses that mean the client is (or was) at the site.
+    static func isOnSite(status: String?, qrScannedIn: Bool) -> Bool {
+        if qrScannedIn { return true }
+        let normalized = (status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: " ", with: "_")
+        return ["on_site", "on_counselling", "consulting", "picked_from_site", "dropped"].contains(normalized)
+    }
+
+    /// - Parameter legacyCabIndex: the old 9-node cab index (0 Scheduled … 8 Done).
+    static func index(legacyCabIndex: Int, completed: Bool, onSite: Bool, ownVehicle: Bool) -> Int {
+        if ownVehicle {
+            if completed || legacyCabIndex >= 8 { return 2 }
+            return onSite ? 1 : 0
+        }
+        if completed || legacyCabIndex >= 8 { return 5 }
+        if onSite { return 4 }
+        return min(max(legacyCabIndex, 0), 3)
+    }
+}
+
 // MARK: - CP outcome names
 
 nonisolated enum CpOutcomeLabels {

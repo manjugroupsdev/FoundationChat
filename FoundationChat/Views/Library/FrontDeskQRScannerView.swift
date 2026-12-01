@@ -23,6 +23,10 @@ struct FrontDeskQRScannerView: View {
     @State private var scannedSiteVisit: ScannedSiteVisit?
     @State private var showSiteVisitOutcome = false
     @State private var outcomeSiteVisitID: String?
+    /// Android parity: the SV page opened from a scan (after the details sheet
+    /// closes, so two sheets never fight), and the one currently shown.
+    @State private var pendingSiteVisitPage: ConvexSiteVisit?
+    @State private var openedSiteVisitPage: ConvexSiteVisit?
     /// MMS-278: the outcome chosen after counselling (Booking / Not Booking).
     @State private var outcomeInitial: String?
     /// MMS-278: the scan marked the client On Site (with GPS) at this time.
@@ -105,6 +109,7 @@ struct FrontDeskQRScannerView: View {
                         onStart: startSiteVisitCounselling,
                         onOpenOutcome: openScannedSiteVisitOutcome,
                         onChooseOutcome: chooseScannedSiteVisitOutcome,
+                        onOpenSiteVisit: openScannedSiteVisitPage,
                         onScanAnother: { showScanResult = false }
                     )
                 } else {
@@ -127,6 +132,10 @@ struct FrontDeskQRScannerView: View {
             .presentationDragIndicator(.visible)
             .presentationBackground(Color.appElevatedSurface)
             .interactiveDismissDisabled(isVisitorActionRunning)
+        }
+        .sheet(item: $openedSiteVisitPage, onDismiss: resetScanner) { visit in
+            SiteVisitOverviewSheet(visit: visit) {}
+                .appLibraryNativeSheet([.large])
         }
         .sheet(isPresented: $showSiteVisitOutcome, onDismiss: resetScanner) {
             if let outcomeSiteVisitID {
@@ -345,6 +354,16 @@ struct FrontDeskQRScannerView: View {
                 // Outcome here. If marking fails, the sheet's button does it.
                 svFlowSupported = await SvFlowSupport.isSupported(token: token)
                 guard !Task.isCancelled else { return }
+                // Android parity: QR already scanned before (counselling started
+                // or later): skip the details sheet and open the SV page for
+                // whoever may record / see its outcome.
+                if svFlowSupported,
+                   Self.opensSiteVisitPageDirectly(resolved, canOperate: canOperateScannedSiteVisit),
+                   let page = Self.siteVisitPage(for: resolved) {
+                    isResolvingInvitation = false
+                    openedSiteVisitPage = page
+                    return
+                }
                 if svFlowSupported, resolved.qrScannedAt == nil,
                    Self.canMarkOnSite(resolved, canOperate: canOperateScannedSiteVisit) {
                     onSiteMarkedAt = await markOnSiteAtScan(token: token, siteVisitID: resolved.id)
@@ -381,6 +400,34 @@ struct FrontDeskQRScannerView: View {
         let status = visit.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let canStartStatus = ["scheduled", "client_started", "picked_up", "on_site"].contains(status)
         return visit.canStartCounselling ?? (canOperate && canStartStatus)
+    }
+
+    /// Android QrScannerFragment: an SV scanned before (or past counselling)
+    /// opens the SV page straight away for someone who may record its outcome
+    /// or is allowed to scan it.
+    fileprivate static func opensSiteVisitPageDirectly(_ visit: ScannedSiteVisit, canOperate: Bool) -> Bool {
+        let status = (visit.status ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        let counsellingStarted = visit.qrScannedAt != nil
+            || ["on_counselling", "picked_from_site", "dropped", "completed"].contains(status)
+        return counsellingStarted && ((visit.canRecordOutcome ?? false) || canOperate)
+    }
+
+    /// The SV page loads the full visit itself; it only needs the id to start.
+    fileprivate static func siteVisitPage(for visit: ScannedSiteVisit) -> ConvexSiteVisit? {
+        var fields: [String: Any] = ["_id": visit.id]
+        if let status = visit.status { fields["status"] = status }
+        if let date = visit.scheduledDate { fields["scheduledDate"] = date }
+        if let outcome = visit.outcome { fields["outcome"] = outcome }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
+        return try? JSONDecoder().decode(ConvexSiteVisit.self, from: data)
+    }
+
+    /// "Open site visit" in the scan sheet: open the SV page once it closes.
+    private func openScannedSiteVisitPage() {
+        guard showScanResult, let visit = scannedSiteVisit, let page = Self.siteVisitPage(for: visit) else { return }
+        pendingSiteVisitPage = page
+        showScanResult = false
     }
 
     /// QR scan → On Site with the phone's GPS (≤ 5 s; marked without a location
@@ -584,6 +631,9 @@ struct FrontDeskQRScannerView: View {
         // Keep the scan locked until the outcome sheet has finished.
         if outcomeSiteVisitID != nil {
             showSiteVisitOutcome = true
+        } else if let page = pendingSiteVisitPage {
+            pendingSiteVisitPage = nil
+            openedSiteVisitPage = page
         } else {
             resetScanner()
         }
@@ -688,6 +738,7 @@ struct FrontDeskQRScannerView: View {
         scannedSiteVisit = nil
         outcomeSiteVisitID = nil
         outcomeInitial = nil
+        pendingSiteVisitPage = nil
         onSiteMarkedAt = nil
         counselling?.cancelPolling()
         counselling = nil
@@ -728,6 +779,8 @@ private struct SiteVisitCounsellingSheet: View {
     let onStart: () async -> Void
     let onOpenOutcome: () -> Void
     let onChooseOutcome: (String) -> Void
+    /// Android parity: staff other than the Site Incharge open the SV page.
+    let onOpenSiteVisit: () -> Void
     let onScanAnother: () -> Void
 
     @State private var countdown = 5
@@ -848,6 +901,15 @@ private struct SiteVisitCounsellingSheet: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.large)
                             .tint(Color(hex: 0x2DAE12))
+                            .disabled(isActionRunning)
+                        }
+                        if newFlow, counselling != nil, !isSiteIncharge, !isCompleted {
+                            Button(action: onOpenSiteVisit) {
+                                Text("Open site visit").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .tint(Color(hex: 0x0B61CA))
                             .disabled(isActionRunning)
                         }
                         Button("Scan another QR", action: onScanAnother)

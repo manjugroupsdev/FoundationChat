@@ -1297,7 +1297,8 @@ private enum SiteVisitDateFormatter {
     }
 }
 
-private struct SiteVisitOverviewSheet: View {
+/// Also opened from the QR scanner (Android parity: a scanned SV opens its page).
+struct SiteVisitOverviewSheet: View {
     let visit: ConvexSiteVisit
     let onChanged: () -> Void
 
@@ -1307,6 +1308,8 @@ private struct SiteVisitOverviewSheet: View {
     @State private var selectedOutcome: SiteVisitOverviewOutcome?
     @State private var showPostponeVisit = false
     @State private var showCancelVisit = false
+    /// Android parity: "Assign follow-up CP" on a Not Booking SV without one.
+    @State private var showAssignFollowUpCp = false
     @State private var detail: CpVisitDetail?
     @State private var staffDirectory: [ConvexStaffListItem] = []
     @State private var projectDirectory: [MarketingProject] = []
@@ -1424,6 +1427,14 @@ private struct SiteVisitOverviewSheet: View {
                 dismiss()
             }
             .appLibraryNativeSheet([.medium])
+        }
+        .sheet(isPresented: $showAssignFollowUpCp) {
+            AssignFollowUpCpSheet(siteVisitId: visit.id, pickupAddress: pickupAddress) {
+                // Reload so the button hides now that the CP exists.
+                onChanged()
+                Task { await loadEnrichedDetail() }
+            }
+            .appLibraryNativeSheet([.large])
         }
     }
 
@@ -1669,6 +1680,18 @@ private struct SiteVisitOverviewSheet: View {
 
             if isVisitClosed {
                 recordedOutcomeCard
+                if canAssignFollowUpCp {
+                    Button {
+                        showAssignFollowUpCp = true
+                    } label: {
+                        Label("Assign follow-up CP", systemImage: "person.badge.plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .tint(Color(hex: 0x0B61CA))
+                }
             } else if !detailLoaded {
                 // MMS-278: "Loading…" until the visit loads, not the list row's guess.
                 if detailLoadFailed {
@@ -2101,13 +2124,12 @@ private struct SiteVisitOverviewSheet: View {
         }
     }
 
+    /// Android parity (SvStatusStepper): the return trip and Consulting stay on Fleet.
     private var stepItems: [(title: String, icon: String)] {
         if isOwnVehicle {
             return [
                 ("SCHEDULED", "checkmark"),
-                ("CLIENT DEPARTURE", "car.fill"),
                 ("ON SITE", "building.2.fill"),
-                ("CONSULTING", "person.2.fill"),
                 ("DONE", "checkmark.circle.fill")
             ]
         }
@@ -2117,9 +2139,6 @@ private struct SiteVisitOverviewSheet: View {
             ("REACHED CP", "mappin"),
             ("PICKED FROM CP", "house.fill"),
             ("ON SITE", "building.2.fill"),
-            ("CONSULTING", "person.2.fill"),
-            ("PICKED FROM SITE", "house.fill"),
-            ("DROPPED", "mappin.circle.fill"),
             ("DONE", "checkmark.circle.fill")
         ]
     }
@@ -2135,31 +2154,18 @@ private struct SiteVisitOverviewSheet: View {
     }
 
     private var currentStepIndex: Int {
+        SvStatusStepper.index(
+            legacyCabIndex: legacyCabStepIndex,
+            completed: siteVisitOutcome?.nilIfBlank != nil || siteVisitConvertedBookingID?.nilIfBlank != nil,
+            onSite: SvStatusStepper.isOnSite(status: serverSiteVisitStatus ?? normalizedStatus, qrScannedIn: isQrScannedIn),
+            ownVehicle: isOwnVehicle
+        )
+    }
+
+    /// The old 9-node cab index (0 Scheduled … 8 Done) from the status and the
+    /// travel-desk stamps; SvStatusStepper maps it onto the new stepper.
+    private var legacyCabStepIndex: Int {
         let proposed = detail?.proposedSiteVisit
-        if isOwnVehicle {
-            var ownIndex: Int
-            switch normalizedStatus {
-            case "completed", "complete", "done", "closed":
-                ownIndex = 4
-            case "consulting", "on_counselling", "picked_from_site", "dropped":
-                ownIndex = 3
-            case "on_site", "arrived", "site_reached":
-                ownIndex = 2
-            case "picked_up", "client_started", "started", "client_departure", "departed", "assigned":
-                ownIndex = 1
-            default:
-                ownIndex = 0
-            }
-
-            if proposed?.travelDeskEndedAt != nil || proposed?.travelDeskOnSiteAt != nil {
-                ownIndex = max(ownIndex, 2)
-            }
-            if proposed?.travelDeskStartedAt != nil {
-                ownIndex = max(ownIndex, 1)
-            }
-            return min(ownIndex, stepItems.count - 1)
-        }
-
         var cabIndex: Int
         switch normalizedStatus {
         case "completed", "complete", "done", "closed":
@@ -2201,7 +2207,7 @@ private struct SiteVisitOverviewSheet: View {
             cabIndex = 1
         }
 
-        return min(cabIndex, stepItems.count - 1)
+        return min(cabIndex, 8)
     }
 
     /// The SV's own status from the loaded detail: what setOutcome checks.
@@ -2226,6 +2232,23 @@ private struct SiteVisitOverviewSheet: View {
             "consulting", "on_counselling", "picked_from_site", "dropped",
             "completed", "complete", "done", "closed"
         ].contains(status.normalizedSiteVisitValue)
+    }
+
+    /// Android SiteVisitOverviewFragment.canAssignFollowUpCp: a Not Booking (or
+    /// postponed) SV without a follow-up CP yet, for its Site Incharge or BDO, or
+    /// staff with scanConsulting / cpVisits.assign.
+    private var canAssignFollowUpCp: Bool {
+        guard detailLoaded else { return false }
+        let outcome = (siteVisitOutcome ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard outcome == "follow_up" || outcome == "postponed" else { return false }
+        guard detail?.proposedSiteVisit?.followUpClientPlaceVisitId?.nilIfBlank == nil else { return false }
+        if authStore.hasPermission("marketing.siteVisits.scanConsulting")
+            || authStore.hasPermission("marketing.cpVisits.assign") {
+            return true
+        }
+        guard let me = authStore.currentSession?.user.staffId ?? authStore.currentSession?.user._id else { return false }
+        let proposed = detail?.proposedSiteVisit
+        return [proposed?.inchargeStaffId, proposed?.bdoStaffId].compactMap { $0?.nilIfBlank }.contains(me)
     }
 
     /// The client's QR scan moved the SV On Site (MMS-278 counselling flow).
