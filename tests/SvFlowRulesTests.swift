@@ -75,5 +75,21 @@ struct SvFlowRulesTests {
         precondition(!CpOutcomeLabels.cpTypeGetsAiOutcomeHint("collection_cp"))
 
         print("SvFlowRulesTests: all checks passed")
+
+        // SV stepper (Android parity): 6 cab / 3 own-vehicle nodes; QR scan = On Site;
+        // a driver-only "on site" (travel desk) stays at Picked From CP.
+        precondition(SvStatusStepper.cabTitles.count == 6 && SvStatusStepper.ownVehicleTitles.count == 3)
+        precondition(SvStatusStepper.index(legacyCabIndex: 0, completed: false, onSite: false, ownVehicle: false) == 0)
+        precondition(SvStatusStepper.index(legacyCabIndex: 2, completed: false, onSite: false, ownVehicle: false) == 2)
+        precondition(SvStatusStepper.index(legacyCabIndex: 4, completed: false, onSite: false, ownVehicle: false) == 3)
+        precondition(SvStatusStepper.index(legacyCabIndex: 3, completed: false, onSite: true, ownVehicle: false) == 4)
+        precondition(SvStatusStepper.index(legacyCabIndex: 1, completed: true, onSite: false, ownVehicle: false) == 5)
+        precondition(SvStatusStepper.index(legacyCabIndex: 8, completed: false, onSite: false, ownVehicle: false) == 5)
+        precondition(SvStatusStepper.index(legacyCabIndex: 3, completed: false, onSite: false, ownVehicle: true) == 0)
+        precondition(SvStatusStepper.index(legacyCabIndex: 0, completed: false, onSite: true, ownVehicle: true) == 1)
+        precondition(SvStatusStepper.index(legacyCabIndex: 0, completed: true, onSite: true, ownVehicle: true) == 2)
+        precondition(SvStatusStepper.isOnSite(status: "scheduled", qrScannedIn: true))
+        precondition(SvStatusStepper.isOnSite(status: "On Counselling", qrScannedIn: false))
+        precondition(!SvStatusStepper.isOnSite(status: "arrived", qrScannedIn: false))
     }
 }

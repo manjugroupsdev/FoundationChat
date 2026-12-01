@@ -621,6 +621,8 @@ struct ProposedSiteVisit: Codable, Sendable {
     let qrScannedAt: Int64?
     let counsellingStartedAt: Int64?
     let counsellingStoppedAt: Int64?
+    /// The follow-up CP assigned after a Not Booking outcome (hides "Assign follow-up CP").
+    let followUpClientPlaceVisitId: String?
 
     enum CodingKeys: String, CodingKey {
         case id = "_id"
@@ -632,6 +634,7 @@ struct ProposedSiteVisit: Codable, Sendable {
         case travelDeskStartedAt, travelDeskArrivedAt, travelDeskOnSiteAt
         case travelDeskPickedFromSiteAt, travelDeskEndedAt
         case qrScannedAt, counsellingStartedAt, counsellingStoppedAt
+        case followUpClientPlaceVisitId
     }
 
     var isMeaningful: Bool {

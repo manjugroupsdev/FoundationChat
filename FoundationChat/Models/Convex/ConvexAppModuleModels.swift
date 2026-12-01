@@ -1200,6 +1200,18 @@ struct SiteVisitIDRequest: Encodable, Sendable {
     let id: String
 }
 
+/// POST siteVisits/assignFollowUpCp (same body as Android's AssignFollowUpCpRequest).
+struct AssignFollowUpCpRequest: Encodable, Sendable {
+    let id: String
+    let assignedStaffId: String
+    /// yyyy-MM-dd
+    let scheduledDate: String
+    /// HH:mm
+    let scheduledTime: String?
+    let notes: String?
+    let visitAddress: String?
+}
+
 struct PostponeSiteVisitRequest: Encodable, Sendable {
     let id: String
     let scheduledDate: String

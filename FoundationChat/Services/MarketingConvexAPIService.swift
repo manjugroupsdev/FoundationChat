@@ -1893,6 +1893,32 @@ extension MarketingConvexAPIService {
         try await requireSuccess(data, fallback: "Couldn't save the counselling stop")
     }
 
+    /// Site Incharge assigns the follow-up CP of a Not Booking SV (Android
+    /// AssignFollowUpCpBottomSheet → POST siteVisits/assignFollowUpCp).
+    static func assignSiteVisitFollowUpCp(
+        token: String,
+        id: String,
+        assignedStaffId: String,
+        scheduledDate: String,
+        scheduledTime: String?,
+        notes: String?,
+        visitAddress: String?
+    ) async throws {
+        let data = try await post(
+            path: "/api/marketing/siteVisits/assignFollowUpCp",
+            token: token,
+            body: AssignFollowUpCpRequest(
+                id: id,
+                assignedStaffId: assignedStaffId,
+                scheduledDate: scheduledDate,
+                scheduledTime: scheduledTime,
+                notes: notes,
+                visitAddress: visitAddress
+            )
+        )
+        try await requireSuccess(data, fallback: "Could not assign the CP. Try again.")
+    }
+
     /// Airix live session for the counselling recording; nil = record without live text.
     static func createSiteVisitLiveSession(token: String, id: String) async throws -> URL? {
         let data = try await post(
