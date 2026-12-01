@@ -197,28 +197,51 @@ struct MyWorkView: View {
             }
     }
 
-    var body: some View {
+    // The observers are split into two short chains with explicitly typed
+    // closures and named handlers: as one 8-modifier chain on `body`, Xcode's
+    // type-checker gave up ("unable to type-check this expression in
+    // reasonable time"). Behaviour is unchanged.
+    private var sessionStaffId: String? { authStore.currentSession?.user.staffId }
+    private var sessionToken: String? { authStore.currentSession?.token }
+
+    private var observedSurface: some View {
         presentedSurface
-            .onChange(of: keypad.modal) { old, new in
+            .onChange(of: keypad.modal) { (old: EmbeddedKeypadState.Modal, new: EmbeddedKeypadState.Modal) in
                 presentationChanged(refresh: old == .keypad && new == .none)
             }
-            .onChange(of: workAllowed) { _, _ in presentationChanged() }
-            .onChange(of: authStore.currentSession?.user.staffId) { _, _ in
-                bindWorkSession(); presentationChanged()
-            }
-            .onChange(of: authStore.currentSession?.token) { _, actor in
-                let change = bindWorkSession()
-                if keypad.bindActor(actor) {
-                    keypadDraft = ""; placedCall = nil; pendingDial = nil
-                    outcomeRequest = nil; reschedule = nil; showsFilters = false
-                    presentationChanged()
-                }
-                if change == .renewed { presentationChanged(refresh: true) }
-            }
-            .onChange(of: calls.snapshot) { _, _ in handleCallIfVisible() }
-            .onAppear { MyWorkCallMonitor.shared.attach() }
-            .onDisappear { keypad.hostVisible = false; store?.afterCallTask?.cancel() }
+            .onChange(of: workAllowed) { (_: Bool, _: Bool) in presentationChanged() }
+            .onChange(of: sessionStaffId) { (_: String?, _: String?) in sessionOwnerChanged() }
+    }
+
+    var body: some View {
+        observedSurface
+            .onChange(of: sessionToken) { (_: String?, actor: String?) in sessionTokenChanged(actor) }
+            .onChange(of: calls.snapshot) { (_: MyWorkCallSnapshot, _: MyWorkCallSnapshot) in handleCallIfVisible() }
+            .onAppear(perform: attachCallMonitor)
+            .onDisappear(perform: hostDisappeared)
             .task(id: scenePhase) { await hostSceneTask() }
+    }
+
+    private func sessionOwnerChanged() {
+        bindWorkSession()
+        presentationChanged()
+    }
+
+    private func sessionTokenChanged(_ actor: String?) {
+        let change = bindWorkSession()
+        if keypad.bindActor(actor) {
+            keypadDraft = ""; placedCall = nil; pendingDial = nil
+            outcomeRequest = nil; reschedule = nil; showsFilters = false
+            presentationChanged()
+        }
+        if change == .renewed { presentationChanged(refresh: true) }
+    }
+
+    private func attachCallMonitor() { MyWorkCallMonitor.shared.attach() }
+
+    private func hostDisappeared() {
+        keypad.hostVisible = false
+        store?.afterCallTask?.cancel()
     }
 
     private func hostSceneTask() async {
