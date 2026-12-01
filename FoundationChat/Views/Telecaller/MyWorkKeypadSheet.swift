@@ -52,31 +52,36 @@ struct MyWorkKeypadSheet: View {
                     .accessibilityLabel("Close keypad")
             }
             .padding(.horizontal)
-            ScrollView {
-                VStack(spacing: 0) {
-                    Text("Call opens the dialer with this number. Press Call there.")
-                        .font(AppModuleFont.rowMeta)
-                        .foregroundStyle(Color.appSecondaryText)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
-                    panelSelector
-                    if panel.mode == .keypad {
-                        displaySection
-                        lookupSection
-                        keypad
-                    } else {
+            // Full page (parity with Android): nothing on the keypad scrolls. The
+            // number field, lookup and the four key rows share the height above the
+            // Call row and the keys are sized to fit it (MyWorkKeyGeometry). Only
+            // Recents scrolls.
+            VStack(spacing: 0) {
+                Text("Call opens the dialer with this number. Press Call there.")
+                    .font(AppModuleFont.rowMeta)
+                    .foregroundStyle(Color.appSecondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                panelSelector
+                if panel.mode == .keypad {
+                    displaySection
+                    lookupSection
+                    keypad
+                } else {
+                    ScrollView {
                         recentCallsSection
+                            .padding(.bottom, 12)
                     }
                 }
-                .padding(.horizontal)
-                .padding(.bottom, 12)
             }
+            .padding(.horizontal)
+            .frame(maxHeight: .infinity, alignment: .top)
         }
         .safeAreaInset(edge: .bottom) {
             if panel.mode == .keypad { callRow.padding(.bottom, 8).background(Color.appElevatedSurface) }
         }
         .background(Color.appScreenBackground.ignoresSafeArea())
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .onAppear { scheduleLookup() }
         .onDisappear { invalidateLookup() }
@@ -138,18 +143,26 @@ struct MyWorkKeypadSheet: View {
     private var keypad: some View {
         let actor = authStore.currentSession?.token
         let receipt = presentation.viewReceipt()
-        return VStack(spacing: 8) {
-            ForEach(0..<keys.count, id: \.self) { row in
-                HStack(spacing: 24) {
-                    ForEach(keys[row]) { key in
-                        MyWorkKeyButton(key: key) {
-                            editNumber(insert: key.primary, actor: actor, receipt: receipt)
+        return GeometryReader { proxy in
+            let side = MyWorkKeyGeometry.side(width: proxy.size.width, height: proxy.size.height)
+            VStack(spacing: 0) {
+                ForEach(0..<keys.count, id: \.self) { row in
+                    // Rows share the keys area equally; keys are centred in their cells.
+                    HStack(spacing: 0) {
+                        ForEach(keys[row]) { key in
+                            MyWorkKeyButton(key: key, side: side) {
+                                editNumber(insert: key.primary, actor: actor, receipt: receipt)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
+                    .frame(maxHeight: .infinity)
                 }
             }
         }
-        .padding(.vertical, 4)
+        // Four rows of the 40pt minimum key plus their 12pt gaps.
+        .frame(minHeight: 4 * (MyWorkKeyGeometry.minimumSide + 12))
+        .padding(.top, 4)
     }
 
     private var callRow: some View {
@@ -407,25 +420,44 @@ private enum MyWorkKey: Identifiable, Hashable {
     }
 }
 
-/// Scaled native keys remain usable in the sheet's scrollable content.
+/// Full-page key size, parity with Android `KeypadKeyGeometry.metrics(width, height, …)`:
+/// a key is as large as its column (a third of the width, less a 20pt gap) and its
+/// row (a quarter of the keys area, less a 12pt gap) allow, between a 40pt floor
+/// and an 88pt cap. Short phones get compact keys that still fit above the Call
+/// row; tall phones get large keys instead of empty space.
+enum MyWorkKeyGeometry {
+    static let minimumSide: CGFloat = 40
+    static let maximumSide: CGFloat = 88
+
+    static func side(width: CGFloat, height: CGFloat) -> CGFloat {
+        let column = width / 3 - 20
+        let row = height / 4 - 12
+        let side = min(column, row, maximumSide)
+        return max(side, min(minimumSide, width / 3), 1)
+    }
+}
+
+/// A round key sized by the page (`MyWorkKeyGeometry`); its labels scale with the key.
 private struct MyWorkKeyButton: View {
     let key: MyWorkKey
+    let side: CGFloat
     let action: () -> Void
-    @ScaledMetric(relativeTo: .title) private var keySize = 56.0
-    @ScaledMetric(relativeTo: .title) private var digitSize = 28.0
+    /// Dynamic Type grows the labels a little (capped at 1.13×, like Android).
+    @ScaledMetric(relativeTo: .title) private var textScale = 1.0
 
     var body: some View {
+        let font = min(max(textScale, 1), 1.13)
         Button(action: action) {
             VStack(spacing: 2) {
                 Text(key.primary)
-                    .font(.system(size: min(digitSize, 38), weight: .semibold, design: .rounded))
+                    .font(.system(size: side * 0.38 * font, weight: .semibold, design: .rounded))
                     .foregroundStyle(Color.appPrimaryText)
                 Text(key.subtitle ?? " ")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: side * 0.15 * font, weight: .semibold))
                     .tracking(1.8)
                     .foregroundStyle(Color.appSecondaryText)
             }
-            .frame(width: min(keySize, 76), height: min(keySize, 76))
+            .frame(width: side, height: side)
             .background(Circle().fill(Color.appSurface))
             .overlay(Circle().stroke(Color.appSeparator, lineWidth: 0.5))
             .contentShape(Circle())
