@@ -39,6 +39,8 @@ nonisolated enum SvFollowUpRules {
 
     static let remarksMin = 250
     static let remarksMax = 500
+    /// Optional typed reason for the Location choice (MMS-279).
+    static let locationReasonMax = 300
 
     struct Draft: Equatable, Sendable {
         var reasons: Set<String> = []
@@ -47,6 +49,8 @@ nonisolated enum SvFollowUpRules {
         var locationLat: Double?
         var locationLng: Double?
         var locationPlaceId: String?
+        /// Optional: why the client wants that location (sent only with Location).
+        var locationReason = ""
         var distanceKm = ""
         var preferredBudget = ""
         var handCashAmount = ""
@@ -171,8 +175,16 @@ nonisolated enum SvFollowUpRules {
                 ? .init(facing: d.plotFacing, areaSqft: number(d.plotAreaSqft) ?? 0, budget: d.plotBudget)
                 : nil,
             misguidedRemarks: ticked.contains("misguided_visit") ? normalizeRemarks(d.misguidedRemarks) : nil,
-            hospitalityRemarks: ticked.contains("hospitality_service") ? normalizeRemarks(d.hospitalityRemarks) : nil
+            hospitalityRemarks: ticked.contains("hospitality_service") ? normalizeRemarks(d.hospitalityRemarks) : nil,
+            locationReason: ticked.contains("location") ? locationReasonValue(d.locationReason) : nil
         )
+    }
+
+    /// The typed location reason, trimmed and capped; nil when empty.
+    static func locationReasonValue(_ text: String) -> String? {
+        let value = normalizeRemarks(text)
+        guard !value.isEmpty else { return nil }
+        return String(value.prefix(locationReasonMax))
     }
 }
 
@@ -199,4 +211,6 @@ nonisolated struct SvFollowUpDetailsPayload: Encodable, Sendable, Equatable {
     let plot: Plot?
     let misguidedRemarks: String?
     let hospitalityRemarks: String?
+    /// MMS-279: optional typed reason for the Location choice.
+    let locationReason: String?
 }

@@ -555,6 +555,19 @@ enum MarketingConvexAPIService {
         return wrapper.units ?? []
     }
 
+    /// Loan customer (B) banks and branches: the web booking form's list.
+    static func getLoanBanks(token: String) async throws -> [LoanBank] {
+        let data = try await get(
+            path: "/api/bookings/loan-banks",
+            token: token,
+            queryItems: [],
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        let wrapper = try await decode(LoanBanksResponse.self, from: data)
+        guard wrapper.success else { throw MarketingAPIError.server(wrapper.error ?? "Failed to load banks") }
+        return wrapper.banks ?? []
+    }
+
     /// Projects that have a 3D layout map and that this staff member can open.
     static func listLayoutMaps(token: String) async throws -> [LayoutMapProject] {
         let data = try await get(
@@ -1632,6 +1645,12 @@ enum MarketingConvexAPIService {
 /// `GeoTrackApi.CpApprovalItem`. Powers the GM approval queue (UI is a later slice).
 struct CpApprovalItem: Codable, Identifiable, Sendable {
     let id: String
+    /// Why it waits: "out_of_geofence", or "client_not_met_sv" (client not met
+    /// on a Same Area SV's CP: the GM confirms the SV or sends the CP back).
+    /// Older servers send none.
+    let reason: String?
+    let svScheduledDate: String?
+    let svScheduledTime: String?
     let outcome: String?
     let notes: String?
     let cpType: String?
@@ -1753,4 +1772,226 @@ enum MarketingAPIError: LocalizedError {
         case .serverBusy: return "The server is busy right now. Please try again shortly."
         }
     }
+}
+
+// MARK: - SV & CP update flow (MMS-278 / MMS-279, Android parity)
+
+/// QR scan → On Site (In Time), with the phone's GPS when it has one.
+struct SiteVisitOnSiteRequest: Encodable, Sendable {
+    let id: String
+    let lat: Double?
+    let lng: Double?
+    let accuracyM: Double?
+}
+
+struct SiteVisitSessionAudioRequest: Encodable, Sendable {
+    let id: String
+    let storageId: String
+    let durationMs: Int64?
+}
+
+struct CpMeetingAudioRequest: Encodable, Sendable {
+    /// The CP trip (fieldVisits) id or the CP visit id.
+    let visitId: String
+    let storageId: String
+    let durationMs: Int64?
+    let arrivalPhotoStorageId: String?
+}
+
+struct SiteVisitOutcomeAnswersRequest: Encodable, Sendable {
+    let id: String
+    /// converted_to_booking | follow_up
+    let outcome: String
+    /// MMS-278 outcome questions (keys as in SvOutcomeAnswersRules).
+    let outcomeAnswers: SvOutcomeAnswersFields
+}
+
+/// Airix live session for the counselling recording / the Not Booking "Record".
+struct SvLiveSessionResponse: Decodable, Sendable {
+    let success: Bool?
+    let enabled: Bool?
+    let sessionId: String?
+    let wsUrl: String?
+    let error: String?
+}
+
+struct SvAiSuggestion: Decodable, Equatable, Sendable {
+    let suggestedOutcome: String?
+    let confidence: String?
+    let summary: String?
+    let incomeRange: String?
+    let budgetPreferred: String?
+    let repaymentMode: String?
+    let propertyType: String?
+    let bookingReasons: [String]?
+    let followUpReasons: [String]?
+}
+
+struct SvAiSuggestionResponse: Decodable, Sendable {
+    let success: Bool?
+    let enabled: Bool?
+    /// disabled | waiting_for_audio | queued | submitted | completed | failed
+    let status: String?
+    let error: String?
+    let suggestion: SvAiSuggestion?
+}
+
+struct CpAiSuggestion: Decodable, Equatable, Sendable {
+    let suggestedOutcome: String?
+    let outcomeLabel: String?
+    let confidence: String?
+    let summary: String?
+}
+
+struct CpAiSuggestionResponse: Decodable, Sendable {
+    let success: Bool?
+    let enabled: Bool?
+    let status: String?
+    let error: String?
+    let suggestion: CpAiSuggestion?
+}
+
+private struct SvFlowMutationResponse: Decodable {
+    let success: Bool
+    let error: String?
+}
+
+extension MarketingConvexAPIService {
+    /// QR scan → On Site with GPS (location optional; older servers ignore it).
+    static func markSiteVisitOnSite(
+        token: String,
+        id: String,
+        lat: Double?,
+        lng: Double?,
+        accuracyM: Double?
+    ) async throws {
+        let data = try await post(
+            path: "/api/marketing/siteVisits/markOnCounselling",
+            token: token,
+            body: SiteVisitOnSiteRequest(id: id, lat: lat, lng: lng, accuracyM: accuracyM)
+        )
+        try await requireSuccess(data, fallback: "Couldn't mark the client On Site")
+    }
+
+    /// Site Incharge's "Start Counselling" after the QR scan (status unchanged).
+    static func startSiteVisitCounselling(token: String, id: String) async throws {
+        let data = try await post(
+            path: "/api/marketing/siteVisits/startCounselling",
+            token: token,
+            body: SiteVisitIDRequest(id: id)
+        )
+        try await requireSuccess(data, fallback: "Couldn't save the counselling start")
+    }
+
+    /// The counselling recording stopped (the Outcome tap); the outcome opens after it.
+    static func stopSiteVisitCounselling(token: String, id: String) async throws {
+        let data = try await post(
+            path: "/api/marketing/siteVisits/stopCounselling",
+            token: token,
+            body: SiteVisitIDRequest(id: id)
+        )
+        try await requireSuccess(data, fallback: "Couldn't save the counselling stop")
+    }
+
+    /// Airix live session for the counselling recording; nil = record without live text.
+    static func createSiteVisitLiveSession(token: String, id: String) async throws -> URL? {
+        let data = try await post(
+            path: "/api/marketing/siteVisits/liveSession",
+            token: token,
+            body: SiteVisitIDRequest(id: id)
+        )
+        return try await liveSessionURL(from: data)
+    }
+
+    /// Airix session for the Not Booking remarks "Record"; nil = not available.
+    static func createSiteVisitDictationSession(token: String, id: String) async throws -> URL? {
+        let data = try await post(
+            path: "/api/marketing/siteVisits/dictationSession",
+            token: token,
+            body: SiteVisitIDRequest(id: id)
+        )
+        return try await liveSessionURL(from: data)
+    }
+
+    static func getSiteVisitAiSuggestion(token: String, id: String) async throws -> SvAiSuggestionResponse {
+        let data = try await get(
+            path: "/api/marketing/siteVisits/aiSuggestion",
+            token: token,
+            queryItems: [URLQueryItem(name: "id", value: id)],
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try await decode(SvAiSuggestionResponse.self, from: data)
+    }
+
+    static func getCpAiSuggestion(token: String, id: String) async throws -> CpAiSuggestionResponse {
+        let data = try await get(
+            path: "/api/marketing/clientPlaceVisits/aiSuggestion",
+            token: token,
+            queryItems: [URLQueryItem(name: "id", value: id)],
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try await decode(CpAiSuggestionResponse.self, from: data)
+    }
+
+    /// Booking path: the outcome questions, saved before the booking form.
+    static func saveSiteVisitOutcomeAnswers(token: String, request: SiteVisitOutcomeAnswersRequest) async throws {
+        let data = try await post(path: "/api/marketing/siteVisits/outcomeAnswers", token: token, body: request)
+        try await requireSuccess(data, fallback: "Couldn't save the outcome questions")
+    }
+
+    static func saveSiteVisitSessionAudio(token: String, request: SiteVisitSessionAudioRequest) async throws {
+        let data = try await post(path: "/api/marketing/siteVisits/sessionAudio", token: token, body: request)
+        try await requireSuccess(data, fallback: "Couldn't save the counselling recording")
+    }
+
+    static func saveCpMeetingAudio(token: String, request: CpMeetingAudioRequest) async throws {
+        let data = try await post(path: "/api/geotrack/visit/meeting-audio", token: token, body: request)
+        try await requireSuccess(data, fallback: "Couldn't save the meeting recording")
+    }
+
+    /// Whether the server has the SV & CP update flow (MMS-278/279): asks the AI
+    /// suggestion route with no id. The new server answers 400 "id is required"
+    /// (no work done); an older one has no such route (plain 404). Nil when the
+    /// network failed (unknown).
+    static func probeSvFlowSupport(token: String) async -> Bool? {
+        do {
+            _ = try await get(
+                path: "/api/marketing/siteVisits/aiSuggestion",
+                token: token,
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            return true
+        } catch where isRouteMissing(error) {
+            return false
+        } catch MarketingAPIError.server, MarketingAPIError.structuredServer {
+            return true
+        } catch {
+            return nil
+        }
+    }
+
+    /// The server doesn't have this route yet (Convex answers a plain 404 "No
+    /// matching routes found"): an older server without the MMS-278/279 flow.
+    /// Callers fall back to the app's earlier behaviour instead of failing.
+    static func isRouteMissing(_ error: Error) -> Bool {
+        if case MarketingAPIError.server(let message) = error { return message == "Request failed (404)" }
+        return false
+    }
+
+    private static func requireSuccess(_ data: Data, fallback: String) async throws {
+        let wrapper = try await decode(SvFlowMutationResponse.self, from: data)
+        guard wrapper.success else { throw MarketingAPIError.server(wrapper.error ?? fallback) }
+    }
+
+    private static func liveSessionURL(from data: Data) async throws -> URL? {
+        let wrapper = try await decode(SvLiveSessionResponse.self, from: data)
+        guard wrapper.success == true, wrapper.enabled == true,
+              let raw = wrapper.wsUrl, raw.hasPrefix("ws") else { return nil }
+        return URL(string: raw)
+    }
+}
+
+extension CpApprovalItem {
+    /// Client not met on a Same Area SV's CP: approve = Confirm SV, reject = Send back.
+    var isClientNotMetSv: Bool { reason == "client_not_met_sv" }
 }

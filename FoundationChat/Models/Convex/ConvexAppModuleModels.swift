@@ -440,13 +440,31 @@ struct InventoryUnit: Decodable, Identifiable, Hashable, Sendable {
     let customerName: String?
     let layoutId: String?
     let layoutCoordinates: InventoryLayoutCoordinates?
+    // Layout map hold placed by this staff (the server marks only the
+    // caller's own holds): bookable by them, for the customer it was held for.
+    // Optional, so an older server's rows still decode.
+    var heldByMe: Bool? = nil
+    var holdCustomerPhone: String? = nil
+    var holdCustomerName: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id = "_id"
         case projectId, unitNumber, unitType, facing, area, dimensions, floor, block
         case priceSnapshot, status, rawStatus, reservedByBookingId, soldByBookingId
         case customerName, layoutId, layoutCoordinates
+        case heldByMe, holdCustomerPhone, holdCustomerName
     }
+}
+
+struct LoanBank: Decodable, Hashable, Sendable {
+    let bankName: String
+    let branches: [String]?
+}
+
+struct LoanBanksResponse: Decodable, Sendable {
+    let success: Bool
+    let banks: [LoanBank]?
+    let error: String?
 }
 
 struct BookingPlotPrefill: Decodable, Sendable {
@@ -770,6 +788,9 @@ struct CreateBookingRequest: Encodable, Sendable {
     let advanceInstrumentDate: String?
     let customerPaymentCategory: String?
     let loanAmountRequested: Double?
+    // Loan customer (B): the bank the loan comes from (web parity).
+    let loanBankName: String?
+    let loanBankBranch: String?
     let paymentPlan: String?
     let freePayment: Bool?
     let allotmentDueAmount: Double?
@@ -916,6 +937,8 @@ struct CreateBookingRequest: Encodable, Sendable {
         advanceInstrumentDate: String? = nil,
         customerPaymentCategory: String? = nil,
         loanAmountRequested: Double? = nil,
+        loanBankName: String? = nil,
+        loanBankBranch: String? = nil,
         paymentPlan: String? = nil,
         freePayment: Bool? = nil,
         allotmentDueAmount: Double? = nil,
@@ -1060,6 +1083,8 @@ struct CreateBookingRequest: Encodable, Sendable {
         self.advanceInstrumentDate = advanceInstrumentDate
         self.customerPaymentCategory = customerPaymentCategory
         self.loanAmountRequested = loanAmountRequested
+        self.loanBankName = loanBankName
+        self.loanBankBranch = loanBankBranch
         self.paymentPlan = paymentPlan
         self.freePayment = freePayment
         self.allotmentDueAmount = allotmentDueAmount

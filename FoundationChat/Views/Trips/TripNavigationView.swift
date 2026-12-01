@@ -128,6 +128,17 @@ struct TripNavigationView: View {
     /// proof attached instead of replaying the arrival/outcome steps.
     @State private var resumeCompletionAfterProofRepair = false
     @State private var completeWithClientNotSeenSheet = false
+    // MMS-279: the CP meeting records in the background after "Yes, I met
+    // the client"; "Complete Trip" stops it, then photo → OTP → outcome.
+    @State private var meetingRecording = false
+    @State private var meetingRecordedForVisit: String?
+    @State private var showMeetingMicBusy = false
+    @State private var cpAiHintShown = false
+    @State private var cpAiHintTask: Task<Void, Never>?
+    /// The server has the SV & CP update flow (else no meeting recording, as before).
+    @State private var svFlowSupported = SvFlowSupport.isKnownSupported
+    /// MMS-279: "Outcome Completed" / "Outcome Saved" / "Sent to GM" after the outcome.
+    @State private var cpCompletionNotice: CpCompletionNotice?
     @State private var otpPhoneMasked: String?
     @State private var otpLat: Double = 0
     @State private var otpLng: Double = 0
@@ -498,6 +509,30 @@ struct TripNavigationView: View {
             }
             .appLibraryNativeSheet([.height(260)])
         }
+        .sheet(item: $cpCompletionNotice) { notice in
+            CpTripCompletedSheet(
+                title: notice.title,
+                message: notice.message,
+                detail: notice.detail,
+                icon: notice.icon,
+                tint: notice.tint
+            ) {
+                cpCompletionNotice = nil
+                dismiss()
+            }
+            .appLibraryNativeSheet([.height(300)])
+            .interactiveDismissDisabled()
+        }
+        .alert("Microphone busy", isPresented: $showMeetingMicBusy) {
+            Button("Try again") {
+                if let id = resolvedVisitId { Task { await startMeetingRecording(id) } }
+            }
+            Button("Continue without recording") {
+                if let id = resolvedVisitId { continueWithoutMeetingRecording(id) }
+            }
+        } message: {
+            Text("The meeting can't be recorded right now. Close other recordings or calls and try again.")
+        }
         .alert(cpRevisitDialogTitle, isPresented: $showCpRevisitConfirmation) {
             Button("Done") {
                 pendingCpRevisit = nil
@@ -564,10 +599,15 @@ struct TripNavigationView: View {
             }
             .appLibraryNativeSheet([.large])
         }
+        .onDisappear { cpAiHintTask?.cancel() }
         .task {
             locationManager.requestLocation()
             initializeTripState()
+            if let id = resolvedVisitId, VisitAudioRecorder.shared.isRecording(VisitAudioRecorder.cpKey(id)) {
+                meetingRecording = true
+            }
             updateMapForKnownDestination()
+            svFlowSupported = await SvFlowSupport.isSupported(token: authStore.currentSession?.token)
             await refreshRouteIfPossible(force: true)
         }
         .task(id: clientPlaceVisitId) {
@@ -921,7 +961,16 @@ struct TripNavigationView: View {
 
     private var actionButtons: some View {
         VStack(spacing: 10) {
-            if isCpVisit && isHeldForApproval {
+            if isCpVisit && meetingRecording {
+                // MMS-279: the meeting records in the background; this stops it.
+                // First, so no other trip state can hide the way to stop it.
+                Button {
+                    onCompleteMeetingTripTapped()
+                } label: {
+                    MconnectButtonLabel("Complete Trip", systemImage: "checkmark.circle.fill")
+                }
+                .buttonStyle(.mconnect(.cta, size: .medium))
+            } else if isCpVisit && isHeldForApproval {
                 // Android hides Start, Swipe and Complete for a held visit.
                 HStack {
                     Image(systemName: "hourglass")
@@ -1854,7 +1903,108 @@ struct TripNavigationView: View {
         cpNoPathPhotoCapture = false
         capturedImage = nil
         recordClientMetEarly()
+        // MMS-279: met the client → the meeting records in the background
+        // first; "Complete Trip" stops it, then the arrival photo and OTP.
+        if let id = resolvedVisitId, recordsMeetingOnTrip, meetingRecordedForVisit != id,
+           !Self.meetingAlreadyRecorded(tripId: id) {
+            Task { await startMeetingRecording(id) }
+            return
+        }
         Task { await requestArrivalOtpThenOpenCamera() }
+    }
+
+    @MainActor
+    private func startMeetingRecording(_ id: String) async {
+        let key = VisitAudioRecorder.cpKey(id)
+        guard await VisitAudioRecorder.requestMicPermission() else {
+            // Microphone not allowed: carry on without the recording (Android).
+            Floater.shared.warning("Microphone is off, so this meeting is not recorded.")
+            continueWithoutMeetingRecording(id)
+            return
+        }
+        guard VisitAudioRecorder.shared.start(key: key) else {
+            arrivalStatusText = nil
+            showMeetingMicBusy = true
+            return
+        }
+        meetingRecording = true
+        arrivalInProgress = false
+        arrivalStatusText = nil
+    }
+
+    private func continueWithoutMeetingRecording(_ id: String) {
+        meetingRecordedForVisit = id
+        meetingRecording = false
+        arrivalInProgress = true
+        Task { await requestArrivalOtpThenOpenCamera() }
+    }
+
+    /// Complete Trip: stops the recording (it uploads in the background),
+    /// then the arrival photo → OTP → outcome.
+    private func onCompleteMeetingTripTapped() {
+        guard let id = resolvedVisitId else { return }
+        if let recording = VisitAudioRecorder.shared.stop(key: VisitAudioRecorder.cpKey(id)) {
+            VisitAudioUploads.shared.enqueue(recording, token: authStore.currentSession?.token)
+        } else {
+            Floater.shared.warning("The meeting recording could not be saved.")
+        }
+        meetingRecordedForVisit = id
+        Self.markMeetingRecorded(tripId: id)
+        meetingRecording = false
+        arrivalInProgress = true
+        Task { await requestArrivalOtpThenOpenCamera() }
+    }
+
+    /// A trip whose meeting was already recorded (screen reopened after
+    /// Complete Trip): "Yes" goes straight to the photo, never records again.
+    private static let recordedTripsKey = "cpMeetingRecordedTrips"
+
+    private static func meetingAlreadyRecorded(tripId: String) -> Bool {
+        (UserDefaults.standard.stringArray(forKey: recordedTripsKey) ?? []).contains(tripId)
+    }
+
+    private static func markMeetingRecorded(tripId: String) {
+        var trips = UserDefaults.standard.stringArray(forKey: recordedTripsKey) ?? []
+        guard !trips.contains(tripId) else { return }
+        trips.append(tripId)
+        UserDefaults.standard.set(Array(trips.suffix(50)), forKey: recordedTripsKey)
+    }
+
+    /// After the OTP: "AI suggests …" from the meeting recording, for the
+    /// client-meeting CP types (checks every 5 s for up to 2 min).
+    private func showCpAiSuggestionWhenReady() {
+        guard !cpAiHintShown, CpOutcomeLabels.cpTypeGetsAiOutcomeHint(cpType),
+              let cpId = clientPlaceVisitId?.nilIfBlank,
+              let token = authStore.currentSession?.token else { return }
+        cpAiHintShown = true
+        cpAiHintTask = Task {
+            for _ in 0..<24 {
+                guard !Task.isCancelled else { return }
+                var response: CpAiSuggestionResponse?
+                do {
+                    response = try await MarketingConvexAPIService.getCpAiSuggestion(token: token, id: cpId)
+                } catch where MarketingConvexAPIService.isRouteMissing(error) {
+                    return
+                } catch {
+                    response = nil
+                }
+                if let response, response.success == true {
+                    switch response.status {
+                    case "disabled", "failed":
+                        return
+                    case "completed":
+                        guard let suggestion = response.suggestion,
+                              let label = suggestion.outcomeLabel ?? suggestion.suggestedOutcome else { return }
+                        let level = suggestion.confidence.map { " (\($0) confidence)" } ?? ""
+                        Floater.shared.info("✨ AI suggests: \(label)\(level). You decide the outcome.")
+                        return
+                    default:
+                        break
+                    }
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
     }
 
     /// Tells the server the moment the staff says they met the client, so the
@@ -2192,6 +2342,7 @@ struct TripNavigationView: View {
         guard let id = resolvedVisitId else { return }
         guard !isHeldForApproval else { return }
         if shouldCollectCpOutcome {
+            showCpAiSuggestionWhenReady()
             arrivalStatusText = nil
             if let workflow = jointWorkflow {
                 let role = verifiedJointActorRole(workflow)
@@ -2498,7 +2649,23 @@ struct TripNavigationView: View {
             }
 
             let isPendingApproval = completion.resolvedCpStatus?.normalizedTripCpMarker == "pending_gm_approval"
-            if isPendingApproval {
+            // MMS-279: the outcome as staff saw it in the picker.
+            let outcomeLabel = isCpVisit
+                ? CpOutcomeLabels.completedLabel(
+                    pendingCpTripCompletion?.outcome ?? reconciledCpOutcome,
+                    svFixed: cpVisitCategory?.normalizedTripCpMarker == "sv_cum_cp"
+                        || cpType?.normalizedTripCpMarker == "sv_cum_cp"
+                )
+                : nil
+            if isPendingApproval && completeWithClientNotSeenSheet && pendingCpRevisit == nil {
+                // Client not met on a Same Area SV's CP: the SV isn't cancelled;
+                // the GM confirms it or sends the CP back.
+                completeWithClientNotSeenSheet = false
+                cpCompletionNotice = .sentToGm
+            } else if isPendingApproval, pendingCpRevisit == nil, let outcomeLabel {
+                completeWithClientNotSeenSheet = false
+                cpCompletionNotice = .outcomeSaved(outcomeLabel)
+            } else if isPendingApproval {
                 completeWithClientNotSeenSheet = false
                 showCpPendingApproval = true
             } else if pendingCpRevisit != nil {
@@ -2507,6 +2674,8 @@ struct TripNavigationView: View {
             } else if completeWithClientNotSeenSheet {
                 completeWithClientNotSeenSheet = false
                 showCpTripCompletedSheet = true
+            } else if let outcomeLabel, completion.resolvedCpStatus != nil, completion.alreadyCompleted != true {
+                cpCompletionNotice = .outcomeCompleted(outcomeLabel)
             } else {
                 dismiss()
             }
@@ -3083,7 +3252,18 @@ struct TripNavigationView: View {
         if isCpVisit && tripProgressStage == .reached && shouldCollectCpOutcome {
             return cpOutcomeActionTitle
         }
-        return "Swipe to Complete Trip"
+        // MMS-279: the CP meeting is recorded after this swipe; Complete Trip comes after it.
+        return recordsMeetingOnTrip ? "Swipe to Client Place Reached" : "Swipe to Complete Trip"
+    }
+
+    /// Every CP type records the meeting once the staff confirms they met the
+    /// client. The Joint CP reviewer doesn't meet the client.
+    private var recordsMeetingOnTrip: Bool {
+        guard isCpVisit, svFlowSupported else { return false }
+        if isJointCpWorkflow, let workflow = jointWorkflow, verifiedJointActorRole(workflow) == "reviewer" {
+            return false
+        }
+        return true
     }
 
     private var cpOutcomeActionTitle: String {
@@ -3738,26 +3918,79 @@ private struct JointCpReviewerRemarksSheet: View {
 
 }
 
+/// MMS-279: what the CP trip shows once the outcome is saved.
+private struct CpCompletionNotice: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+    let detail: String?
+    let icon: String
+    let tint: Color
+
+    static func outcomeCompleted(_ outcome: String) -> CpCompletionNotice {
+        CpCompletionNotice(
+            title: "Outcome Completed",
+            message: "The outcome is recorded and this CP visit is complete.",
+            detail: "\(outcome) · Outcome recorded",
+            icon: "checkmark.circle.fill",
+            tint: Color(hex: 0x2DAE12)
+        )
+    }
+
+    static func outcomeSaved(_ outcome: String) -> CpCompletionNotice {
+        CpCompletionNotice(
+            title: "Outcome Saved",
+            message: "The outcome is saved and waiting for GM approval.",
+            detail: "\(outcome) · Waiting for GM approval",
+            icon: "clock.badge.checkmark.fill",
+            tint: Color(hex: 0xD97706)
+        )
+    }
+
+    /// Client not met on a Same Area SV's CP: the GM decides on the SV.
+    static let sentToGm = CpCompletionNotice(
+        title: "Sent to GM",
+        message: "You marked that you did not see the client. The GM will confirm the site visit or send this CP back to you.",
+        detail: "Client not seen · Waiting for GM approval",
+        icon: "person.badge.clock.fill",
+        tint: Color(hex: 0xD97706)
+    )
+}
+
 private struct CpTripCompletedSheet: View {
+    var title = "CP Visit Completed"
+    var message = "The client-not-available outcome has been recorded and the trip is closed."
+    var detail: String? = nil
+    var icon = "checkmark.circle.fill"
+    var tint = Color(hex: 0x2DAE12)
     let onBackHome: () -> Void
 
     var body: some View {
         VStack(spacing: 16) {
-            Image(systemName: "checkmark.circle.fill")
+            Image(systemName: icon)
                 .font(.system(size: 38, weight: .semibold))
-                .foregroundStyle(Color(hex: 0x2DAE12))
+                .foregroundStyle(tint)
                 .frame(width: 72, height: 72)
-                .background(Color(hex: 0x2DAE12).opacity(0.10), in: Circle())
+                .background(tint.opacity(0.10), in: Circle())
             .padding(.top, 22)
 
-            Text("CP Visit Completed")
+            Text(title)
                 .font(.title3.weight(.semibold))
 
-            Text("The client-not-available outcome has been recorded and the trip is closed.")
+            Text(message)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 280)
+
+            if let detail {
+                Text(detail)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(tint.opacity(0.10), in: Capsule())
+            }
 
             Button(action: onBackHome) {
                 Label("Back Home", systemImage: "house.fill")

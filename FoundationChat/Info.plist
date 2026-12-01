@@ -33,7 +33,7 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>M-Chat uses your location for attendance punch-in, visits, and GeoTrack tracking when required.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>M-Chat needs microphone access for Modern Dialer calls and voice messages.</string>
+	<string>M-Chat needs microphone access for Modern Dialer calls, voice messages, and recording site visit counselling and client meetings.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>M-Chat uses motion data to improve location tracking accuracy and detect activity during trips.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

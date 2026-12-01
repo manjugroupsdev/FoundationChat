@@ -125,6 +125,9 @@ struct LayoutMapView: View {
     private struct BookingTarget: Identifiable {
         let project: MarketingProject
         let unit: InventoryUnit
+        // The customer typed on the plot, or the hold's customer (web parity).
+        let customerPhone: String?
+        let customerName: String?
         var id: String { unit.id }
     }
 
@@ -151,7 +154,9 @@ struct LayoutMapView: View {
                     sessionToken: token,
                     reloadCount: reloadCount,
                     onPhase: { phase = $0 },
-                    onBook: { plotNo in Task { await book(plotNo: plotNo) } }
+                    onBook: { request in
+                        Task { await book(plotNo: request.plotNo, customerPhone: request.customerPhone, customerName: request.customerName) }
+                    }
                 )
                 .ignoresSafeArea(edges: .bottom)
                 .opacity(phase == .ready ? 1 : 0)
@@ -179,7 +184,12 @@ struct LayoutMapView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .sheet(item: $bookingTarget) { target in
-            BookingCreateView(initialProject: target.project, initialUnit: target.unit)
+            BookingCreateView(
+                initialProject: target.project,
+                initialUnit: target.unit,
+                initialCustomerPhone: target.customerPhone,
+                initialCustomerName: target.customerName
+            )
                 .appLibraryNativeSheet([.height(720), .large])
                 .presentationBackground(Color.appElevatedSurface)
         }
@@ -188,7 +198,7 @@ struct LayoutMapView: View {
 
     /// The map knows a plot by its number; the booking form needs the project and that plot's unit row.
     @MainActor
-    private func book(plotNo: String) async {
+    private func book(plotNo: String, customerPhone: String?, customerName: String?) async {
         guard let token = authStore.currentSession?.token else { return }
         // Same normalisation the map uses, so "A-12" and "a 12" are one plot.
         func key(_ value: String?) -> String {
@@ -205,7 +215,14 @@ struct LayoutMapView: View {
                 message = "Plot \(plotNo) is not set up for booking yet."
                 return
             }
-            bookingTarget = BookingTarget(project: marketingProject, unit: unit)
+            // Booking your own hold starts from the customer it was held for.
+            let ownHold = unit.heldByMe == true
+            bookingTarget = BookingTarget(
+                project: marketingProject,
+                unit: unit,
+                customerPhone: customerPhone ?? (ownHold ? unit.holdCustomerPhone : nil),
+                customerName: customerName ?? (ownHold ? unit.holdCustomerName : nil)
+            )
         } catch {
             message = error.localizedDescription
         }
@@ -217,7 +234,15 @@ private struct LayoutMapWebView: UIViewRepresentable {
     let sessionToken: String
     let reloadCount: Int
     let onPhase: (LayoutMapView.Phase) -> Void
-    let onBook: (String) -> Void
+    let onBook: (BookRequest) -> Void
+
+    /// "Book this plot" from the page: the plot and, when typed on the plot or
+    /// held for someone, the customer (web /marketing/bookings/new?phone=&clientName=).
+    struct BookRequest {
+        let plotNo: String
+        let customerPhone: String?
+        let customerName: String?
+    }
 
     private static let bridgeName = "mconnectLayout"
 
@@ -305,7 +330,12 @@ private struct LayoutMapWebView: UIViewRepresentable {
                   body["type"] as? String == "book",
                   let plotNo = body["plotNo"] as? String, !plotNo.isEmpty
             else { return }
-            parent.onBook(plotNo)
+            func text(_ key: String) -> String? {
+                guard let value = (body[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !value.isEmpty else { return nil }
+                return value
+            }
+            parent.onBook(BookRequest(plotNo: plotNo, customerPhone: text("customerPhone"), customerName: text("customerName")))
         }
     }
 }

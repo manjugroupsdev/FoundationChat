@@ -572,6 +572,8 @@ private struct AppLibrarySection: Identifiable {
                 : nil,
             // Same gate as the web's Marketing > Layout Maps route.
             canAny([
+                // The web's own Layout Maps permission, and booking staff (they book from the map).
+                "marketing.layoutMaps.view", "marketing.bookings.create",
                 "marketing.dashboard.viewOwn", "marketing.dashboard.viewTeam",
                 "marketing.dashboard.viewAll", "marketing.dashboard.view",
                 "marketing.bookings.viewOwn", "marketing.bookings.viewTeam",

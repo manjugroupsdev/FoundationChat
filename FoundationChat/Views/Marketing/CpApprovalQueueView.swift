@@ -119,19 +119,23 @@ struct CpApprovalQueueView: View {
         .sheet(item: $routeTarget) { item in
             CpApprovalTripDetailSheet(item: item)
         }
-        .alert("Reject & reassign", isPresented: Binding(
+        .alert(rejectTarget?.isClientNotMetSv == true ? "Send back to the field staff" : "Reject & reassign", isPresented: Binding(
             get: { rejectTarget != nil },
             set: { if !$0 { rejectTarget = nil } }
         )) {
-            TextField("Reason for rejecting", text: $rejectRemark)
+            TextField(rejectTarget?.isClientNotMetSv == true ? "Reason for sending back" : "Reason for rejecting", text: $rejectRemark)
             Button("Cancel", role: .cancel) { rejectTarget = nil }
-            Button("Reject", role: .destructive) {
+            Button(rejectTarget?.isClientNotMetSv == true ? "Send back" : "Reject", role: .destructive) {
                 if let target = rejectTarget {
                     Task { await reject(target, remark: rejectRemark) }
                 }
             }
         } message: {
-            Text("This reopens the visit for \(rejectTarget?.staffName ?? "the staff") with your remark.")
+            if rejectTarget?.isClientNotMetSv == true {
+                Text("This reopens the CP for \(rejectTarget?.staffName ?? "the staff") to meet the client. The SV stays waiting for confirmation.")
+            } else {
+                Text("This reopens the visit for \(rejectTarget?.staffName ?? "the staff") with your remark.")
+            }
         }
         .floaterAlert($actionErrorMessage)
     }
@@ -198,6 +202,7 @@ struct CpApprovalQueueView: View {
         defer { busyItemId = nil }
         do {
             try await MarketingConvexAPIService.approveCpCompletion(token: token, id: item.id)
+            Floater.shared.success(item.isClientNotMetSv ? "SV confirmed" : "Approved")
             LocalCache.remove(cacheKey)
             await load()
         } catch {
@@ -218,6 +223,7 @@ struct CpApprovalQueueView: View {
         defer { busyItemId = nil }
         do {
             try await MarketingConvexAPIService.rejectCpCompletion(token: token, id: item.id, remark: trimmed)
+            Floater.shared.success(item.isClientNotMetSv ? "Sent back to the field staff" : "Rejected & reassigned")
             LocalCache.remove(cacheKey)
             await load()
         } catch {
@@ -353,7 +359,7 @@ private struct CpApprovalCard: View {
             } else {
             HStack(spacing: 8) {
                 Button(action: onReject) {
-                    Text("Reject")
+                    Text(item.isClientNotMetSv ? "Send back" : "Reject")
                 }
                 .buttonStyle(.mconnect(.dangerOutline))
                 .disabled(isBusy)
@@ -363,7 +369,7 @@ private struct CpApprovalCard: View {
                         if isBusy {
                             ProgressView().tint(.white)
                         } else {
-                            Text("Approve")
+                            Text(item.isClientNotMetSv ? "Confirm SV" : "Approve")
                         }
                     }
                 }
@@ -401,6 +407,17 @@ private struct CpApprovalCard: View {
 
     private var evidenceRows: [(label: String, value: String)] {
         var rows: [(String, String)] = []
+        if item.isClientNotMetSv {
+            // Client not met on a Same Area SV's CP: the GM confirms the SV or sends it back.
+            rows.append(("Waiting for", "Confirm the SV (client not met)"))
+            let svDate = [item.svScheduledDate?.blankToNil, item.svScheduledTime?.blankToNil]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            if !svDate.isEmpty { rows.append(("SV on", svDate)) }
+            if let place = item.placeName?.blankToNil { rows.append(("Location", place)) }
+            if let reason = (item.notes ?? item.staffRemark)?.blankToNil { rows.append(("Staff reason", reason)) }
+            return rows
+        }
         if let place = placeLine, !place.isEmpty { rows.append(("Location", place)) }
         if let outcome = item.outcome?.blankToNil {
             rows.append(("Outcome", ApprovalFormatting.cpType(outcome)))
