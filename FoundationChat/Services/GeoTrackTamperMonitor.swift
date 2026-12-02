@@ -46,6 +46,15 @@ final class GeoTrackTamperMonitor {
     /// A flight-mode ON was reported and its OFF is still owed.
     private(set) var flightModeReported = false
 
+    /// India day this monitoring run belongs to (MMS-342). A report made after
+    /// the date rolls over stops tracking instead of queueing an event for a
+    /// day the staff member never clocked in to (the midnight stop timer can
+    /// fire late while the app is suspended).
+    private(set) var verifiedDay: String?
+
+    /// Called when a report is attempted after the India day has ended.
+    var onAttendanceDayEnded: (() -> Void)?
+
     /// Async closure that dispatches a detected event to the GeoTrack transport.
     /// Injectable so tests can capture events without network I/O.
     var reportHandler: (GeoTrackTamperEventType, [String: String]) async -> Void
@@ -119,6 +128,7 @@ final class GeoTrackTamperMonitor {
         guard !isRunning else { return }
         isRunning = true
         lastReportedAt = [:]
+        verifiedDay = LocalPunchState.indiaDay(nowProvider())
 
         checkDeviceReboot()
         checkInitialGPSStatus(status: currentAuthStatus)
@@ -132,6 +142,7 @@ final class GeoTrackTamperMonitor {
     /// Stop all monitoring. Call when the tracking session ends.
     func stop() {
         isRunning = false
+        verifiedDay = nil
         pathMonitor?.cancel()
         pathMonitor = nil
     }
@@ -315,6 +326,10 @@ final class GeoTrackTamperMonitor {
         metadata: [String: String] = [:]
     ) {
         let now = nowProvider()
+        if let verifiedDay, verifiedDay != LocalPunchState.indiaDay(now) {
+            onAttendanceDayEnded?()
+            return
+        }
         if let last = lastReportedAt[type],
            now.timeIntervalSince(last) < Self.cooldownDuration {
             return   // Suppress: still inside cooldown window

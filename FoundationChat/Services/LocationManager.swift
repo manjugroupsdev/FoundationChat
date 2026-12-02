@@ -177,6 +177,11 @@ final class LocationTracker: NSObject {
         heartbeat.onSendBlocked = { [weak self] in
             Task { await self?.stopAndFinalize() }
         }
+        // MMS-342: a device-state report after the India day ended stops
+        // tracking, like the heartbeat, instead of queueing a new-day event.
+        tamperMonitor.onAttendanceDayEnded = { [weak self] in
+            Task { await self?.stopAndFinalize() }
+        }
         scheduleAttendanceDayBoundaryStop()
 
         // Start tamper monitoring, heartbeat loop, and activity recognition
