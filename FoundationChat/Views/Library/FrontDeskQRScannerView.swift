@@ -808,6 +808,15 @@ private struct SiteVisitCounsellingSheet: View {
         counselling == nil
             && (visit?.canRecordOutcome ?? canOperateFallback) && canRecordStatus && !isCompleted
     }
+    /// The Site Incharge started counselling (recording or later): only the
+    /// counselling steps stay for them. Other staff can still scan the next QR.
+    private var counsellingStarted: Bool {
+        guard isSiteIncharge, let counselling, !isCompleted else { return false }
+        switch counselling.step(outcomeOpen: true, qrScannedIn: true) {
+        case .outcome, .choices: return true
+        case .none, .startCounselling: return false
+        }
+    }
     private var canActOnScannedVisit: Bool {
         (visit?.canRecordOutcome ?? canOperateFallback) || (visit?.canStartCounselling ?? canOperateFallback)
     }
@@ -872,16 +881,6 @@ private struct SiteVisitCounsellingSheet: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle((canStart || canOpenOutcome || isCompleted || counselling != nil) ? Color.appSecondaryText : Color(hex: 0xB54708))
                                 .fixedSize(horizontal: false, vertical: true)
-
-                            if let counselling, !isCompleted, canActOnScannedVisit {
-                                SvCounsellingGateView(
-                                    controller: counselling,
-                                    step: counselling.step(outcomeOpen: true, qrScannedIn: true),
-                                    isSiteIncharge: isSiteIncharge,
-                                    token: token,
-                                    onChoose: onChooseOutcome
-                                )
-                            }
                         }
                         .padding(20)
                     }
@@ -893,6 +892,17 @@ private struct SiteVisitCounsellingSheet: View {
             .safeAreaInset(edge: .bottom) {
                 if !isLoading {
                     VStack(spacing: 10) {
+                        // Start Counselling → Outcome → Booking / Not Booking, pinned at the
+                        // bottom so it never sits under (or covers) the visit details.
+                        if let counselling, !isCompleted, canActOnScannedVisit {
+                            SvCounsellingGateView(
+                                controller: counselling,
+                                step: counselling.step(outcomeOpen: true, qrScannedIn: true),
+                                isSiteIncharge: isSiteIncharge,
+                                token: token,
+                                onChoose: onChooseOutcome
+                            )
+                        }
                         if canStart {
                             Button { Task { await onStart() } } label: {
                                 if isActionRunning { ProgressView().frame(maxWidth: .infinity) }
@@ -912,11 +922,18 @@ private struct SiteVisitCounsellingSheet: View {
                             .tint(Color(hex: 0x0B61CA))
                             .disabled(isActionRunning)
                         }
-                        Button("Scan another QR", action: onScanAnother)
+                        // Once counselling has started (recording / outcome), leaving to scan
+                        // another QR is hidden so the visit isn't abandoned mid-counselling.
+                        if !counsellingStarted {
+                            Button(action: onScanAnother) {
+                                Text("Scan another QR").frame(maxWidth: .infinity)
+                            }
                             .buttonStyle(.bordered)
                             .controlSize(.large)
                             .disabled(isActionRunning)
+                        }
                     }
+                    .frame(maxWidth: .infinity)
                     .padding(16)
                     .background(.bar)
                 }
