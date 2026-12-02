@@ -672,6 +672,83 @@ enum MarketingConvexAPIService {
         return prefill
     }
 
+    /// GET /api/bookings/visit-source — the web booking form's source
+    /// auto-mapping. nil when the number has no lead / SV / CP history.
+    /// Throws `BookingVisitSourceLookupFailure` for a 5xx, a network failure
+    /// or an unreadable reply (the form shows Retry and blocks Send for
+    /// approval); 400/401/403 throw `MarketingAPIError` as usual.
+    static func getBookingVisitSource(
+        token: String,
+        phone: String,
+        leadId: String?,
+        siteVisitId: String?,
+        cpVisitId: String?
+    ) async throws -> BookingVisitSource? {
+        struct Wrapper: Decodable {
+            let success: Bool
+            let source: BookingVisitSource?
+            let error: String?
+        }
+        var queryItems = [URLQueryItem(name: "phone", value: phone)]
+        for (name, value) in [("leadId", leadId), ("siteVisitId", siteVisitId), ("cpVisitId", cpVisitId)] {
+            if let value, !value.isEmpty { queryItems.append(URLQueryItem(name: name, value: value)) }
+        }
+        var components = URLComponents(string: "\(baseURL)/api/bookings/visit-source")
+        components?.queryItems = queryItems
+        guard let url = components?.url else { throw MarketingAPIError.badURL }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let data: Data
+        let status: Int
+        do {
+            let (body, response) = try await IssueReporter.data(for: request)
+            data = body
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            throw BookingVisitSourceLookupFailure()
+        }
+        if status == 401 {
+            SessionInvalidationBus.emit(for: request, responseData: data)
+            throw MarketingAPIError.unauthorized
+        }
+        if (400..<500).contains(status), status != 429 {
+            let message = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw MarketingAPIError.server(message ?? "Request failed (\(status))")
+        }
+        guard (200..<300).contains(status),
+              let wrapper = try? await BackgroundJSONDecoder.decode(Wrapper.self, from: data),
+              wrapper.success else {
+            throw BookingVisitSourceLookupFailure()
+        }
+        return wrapper.source
+    }
+
+    /// GET /api/bookings/client-source-options — the web's Client Source list
+    /// (with the project's campaigns) and the campaign names.
+    static func getBookingClientSourceOptions(
+        token: String,
+        projectId: String?
+    ) async throws -> BookingClientSourceOptions {
+        var queryItems: [URLQueryItem] = []
+        if let projectId, !projectId.isEmpty {
+            queryItems.append(URLQueryItem(name: "projectId", value: projectId))
+        }
+        let data = try await get(
+            path: "/api/bookings/client-source-options",
+            token: token,
+            queryItems: queryItems,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        let wrapper = try await decode(BookingClientSourceOptions.self, from: data)
+        guard wrapper.success else {
+            throw MarketingAPIError.server(wrapper.error ?? "Client source list failed")
+        }
+        return wrapper
+    }
+
     static func getBookingConversionPrefill(
         token: String,
         mobileNumber: String
@@ -1740,6 +1817,12 @@ private struct SameDayCpVisitResponse: Decodable {
     let code: String?
     let error: String?
     let existingVisit: Existing?
+}
+
+/// The booking visit/source lookup could not answer (5xx, network failure or
+/// an unreadable reply). Not a "no source" answer: Send for approval waits.
+struct BookingVisitSourceLookupFailure: LocalizedError {
+    var errorDescription: String? { "Visit/source lookup failed." }
 }
 
 enum MarketingAPIError: LocalizedError {

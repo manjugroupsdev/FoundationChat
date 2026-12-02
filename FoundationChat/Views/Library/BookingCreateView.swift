@@ -108,6 +108,16 @@ struct BookingCreateView: View {
     @State private var lastAutoThirdPaymentAmount = ""
     @State private var lastAutoFourthPaymentAmount = ""
     @State private var lastAutoThirdPaymentDate = ""
+    // Booking source auto-mapping (web parity): the server's Client Source
+    // list and the visit/source lookup for the customer (and SV) mobile.
+    @State private var clientSourceServerOptions: [String]?
+    @State private var campaignOptions: [String] = []
+    @State private var clientSourceOptionsTask: Task<Void, Never>?
+    @State private var visitSourceTask: Task<Void, Never>?
+    @State private var visitSourceRequestedKey: BookingVisitSourceLookupKey?
+    @State private var activeVisitSource: BookingVisitSource?
+    @State private var isLoadingVisitSource = false
+    @State private var visitSourceLookupFailed = false
 
     init(
         initialProject: MarketingProject? = nil,
@@ -225,6 +235,12 @@ struct BookingCreateView: View {
         .onChange(of: booking.clientImageStorageId) { _, storageId in
             scheduleClientImageURLResolution(for: storageId)
         }
+        .onChange(of: visitSourceLookupKey) { _, _ in
+            scheduleVisitSourceLookup()
+        }
+        .onChange(of: booking.projectId) { _, _ in
+            loadClientSourceOptions()
+        }
     }
 
     @MainActor
@@ -238,6 +254,10 @@ struct BookingCreateView: View {
         await resolveSelectedProjectSpecialPaymentIfNeeded()
         scheduleBookingTypeAutofill()
         prefillCustomerFromMap(phone: initialCustomerPhone, name: initialCustomerName)
+        loadClientSourceOptions()
+        // The form can open with a mobile already known (SV / CP, a layout
+        // map hold, a restored draft): look its source up straight away.
+        scheduleVisitSourceLookup()
         guard let initialUnit else { return }
         await loadPlotPrefill(for: initialUnit)
     }
@@ -265,6 +285,8 @@ struct BookingCreateView: View {
         plotPrefillTask?.cancel()
         bookingTypeAutofillTask?.cancel()
         homeGeocodeTask?.cancel()
+        visitSourceTask?.cancel()
+        clientSourceOptionsTask?.cancel()
     }
 
     private var bookingPickerView: some View {
@@ -295,6 +317,11 @@ struct BookingCreateView: View {
                     )
                 },
                 onSelect: { item in
+                    // A hand-picked original staff slot is never replaced by
+                    // a later automatic fill.
+                    if let role = field.bookingSourceStaffRole {
+                        BookingSourceRules.markEdited(&booking.sourcePrefill, key: role.rawValue, value: item.id)
+                    }
                     setStaffSelection(item.id, for: field)
                     activeStaffPicker = nil
                 }
@@ -923,13 +950,86 @@ struct BookingCreateView: View {
         AnyView(
             VStack(alignment: .leading, spacing: 10) {
                 sectionTitle("Source / Referral")
-                DirectBookingPicker("Client Source", value: $booking.clientSource, placeholder: "Select Source", icon: "person.2", options: ["Direct / Walk-in", "Reference", "Channel Partner", "Site Visit", "Online / Social Media", "Other"])
-                DirectBookingTextField("Source / Reference Name", text: $booking.clientSourceName, placeholder: "Name, CP, or campaign", icon: "person")
-                DirectBookingTextField("Source / Reference Mobile", text: $booking.clientSourceMobile, placeholder: "Mobile number", icon: "phone", keyboard: .phonePad)
+                visitSourceLookupStatus
+                DirectBookingPicker("Client Source", value: sourceFieldBinding("clientSource", \.clientSource), placeholder: "Select Source", icon: "person.2", options: clientSourcePickerOptions)
+                    .disabled(isClientSourceLocked)
+                secondaryCampaignField
+                DirectBookingTextField("Source / Reference Name", text: sourceFieldBinding("clientSourceName", \.clientSourceName), placeholder: "Name, CP, or campaign", icon: "person")
+                    .disabled(isClientSourceLocked)
+                DirectBookingTextField("Source / Reference Mobile", text: sourceFieldBinding("clientSourceMobile", \.clientSourceMobile), placeholder: "Mobile number", icon: "phone", keyboard: .phonePad)
+                    .disabled(isClientSourceLocked)
                 DirectBookingTextField("Referral Benefit", text: $booking.referralBenefit, placeholder: "If any", icon: "gift")
                 androidCheckRow("Is Against Site Visit? *", isOn: $booking.isAgainstSV, onText: "Yes", offText: "No (Online Sales)")
                 siteVisitDetails
             }
+        )
+    }
+
+    /// Platform / Secondary campaign: only for a campaign Client Source.
+    private var secondaryCampaignField: AnyView {
+        guard isCampaignClientSource else { return AnyView(EmptyView()) }
+        let binding = sourceFieldBinding("secondaryCampaign", \.secondaryCampaign, uppercased: true)
+        return AnyView(
+            VStack(alignment: .leading, spacing: 6) {
+                DirectBookingTextField("Platform / Secondary", text: binding, placeholder: "e.g. META, GOOGLE, FLEX", icon: "megaphone")
+                    .disabled(isClientSourceLocked)
+                if !isClientSourceLocked {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(BookingSourceRules.secondaryCampaignSuggestions, id: \.self) { suggestion in
+                                Button(suggestion) { binding.wrappedValue = suggestion }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color(hex: 0x20B40B))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 26)
+                                    .background(Color.appSurface, in: Capsule())
+                                    .overlay(Capsule().stroke(Color.adaptiveTint(0xDDEFE0), lineWidth: 1))
+                                    .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 1)
+                    }
+                }
+            }
+        )
+    }
+
+    /// Visit/source lookup state beside the source fields: running, failed
+    /// (with Retry), or the source it filled.
+    private var visitSourceLookupStatus: AnyView {
+        if visitSourceLookupFailed {
+            return AnyView(
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text("Visit/source lookup failed.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Retry") { scheduleVisitSourceLookup(force: true) }
+                        .font(.system(size: 12, weight: .bold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.orange)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            )
+        }
+        if isLoadingVisitSource {
+            return AnyView(
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Looking up visit/source...")
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.appSecondaryText)
+            )
+        }
+        guard isClientSourceLocked else { return AnyView(EmptyView()) }
+        return AnyView(
+            Label("Source filled from the visit/lead", systemImage: "lock.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.appSecondaryText)
         )
     }
 
@@ -2123,42 +2223,48 @@ struct BookingCreateView: View {
                 )
             },
             onSelect: { project in
-                unitListTask?.cancel()
-                plotPrefillTask?.cancel()
-                selectedProject = project
-                selectedProjectSpecialPaymentEnabled = project.specialPaymentEnabled
-                booking.projectId = project.id
-                booking.projectName = project.name ?? ""
-                applyProjectOffer(
-                    name: project.promoOffer,
-                    value: project.projectOfferValue,
-                    terms: project.projectOfferTerms,
-                    validityDays: project.projectOfferValidityDays
-                )
-                selectedUnit = nil
-                availableUnits = []
-                unitsProjectId = nil
-                unitLoadError = nil
-                isLoadingUnits = false
-                plotPrefill = nil
-                lastAutoFilledPlotId = nil
-                plotPrefillError = nil
-                isLoadingPlotPrefill = false
-                booking.plotId = ""
-                booking.plotNo = ""
-                if booking.paymentPlan == "Special", project.specialPaymentEnabled == false {
-                    booking.paymentPlan = "Regular"
-                }
-                showProjectPicker = false
-                Task {
-                    await resolveSelectedProjectSpecialPaymentIfNeeded(
-                        overwriteProjectOffer: true
-                    )
-                }
-                startUnitLoad(for: project, presentWhenReady: false)
+                selectProject(project)
             }
         )
         .appLibraryNativeSheet([.medium, .large])
+    }
+
+    /// Picking a project (by hand, or from the visit/source lookup).
+    @MainActor
+    private func selectProject(_ project: MarketingProject) {
+        unitListTask?.cancel()
+        plotPrefillTask?.cancel()
+        selectedProject = project
+        selectedProjectSpecialPaymentEnabled = project.specialPaymentEnabled
+        booking.projectId = project.id
+        booking.projectName = project.name ?? ""
+        applyProjectOffer(
+            name: project.promoOffer,
+            value: project.projectOfferValue,
+            terms: project.projectOfferTerms,
+            validityDays: project.projectOfferValidityDays
+        )
+        selectedUnit = nil
+        availableUnits = []
+        unitsProjectId = nil
+        unitLoadError = nil
+        isLoadingUnits = false
+        plotPrefill = nil
+        lastAutoFilledPlotId = nil
+        plotPrefillError = nil
+        isLoadingPlotPrefill = false
+        booking.plotId = ""
+        booking.plotNo = ""
+        if booking.paymentPlan == "Special", project.specialPaymentEnabled == false {
+            booking.paymentPlan = "Regular"
+        }
+        showProjectPicker = false
+        Task {
+            await resolveSelectedProjectSpecialPaymentIfNeeded(
+                overwriteProjectOffer: true
+            )
+        }
+        startUnitLoad(for: project, presentWhenReady: false)
     }
 
     private var unitPickerSheet: some View {
@@ -2180,28 +2286,35 @@ struct BookingCreateView: View {
                 )
             },
             onSelect: { unit in
-                guard isAvailableForBooking(unit) else {
-                    errorMessage = "Unit is no longer available"
-                    return
-                }
-                selectedUnit = unit
-                booking.plotId = unit.id
-                booking.plotNo = unit.unitNumber ?? ""
-                if unit.heldByMe == true {
-                    prefillCustomerFromMap(phone: unit.holdCustomerPhone, name: unit.holdCustomerName)
-                }
-                // Offers are configured on the project, not on a plot. Put
-                // the cached project values back immediately on every plot
-                // change; the plot-prefill response can then refine them.
-                reapplySelectedProjectOffer()
-                showUnitPicker = false
-                plotPrefillTask?.cancel()
-                plotPrefillTask = Task {
-                    await loadPlotPrefill(for: unit)
-                }
+                selectUnit(unit)
             }
         )
         .appLibraryNativeSheet([.medium, .large])
+    }
+
+    /// Picking a plot (by hand, or from the visit/source lookup); loads the
+    /// plot-prefill pricing as usual.
+    @MainActor
+    private func selectUnit(_ unit: InventoryUnit) {
+        guard isAvailableForBooking(unit) else {
+            errorMessage = "Unit is no longer available"
+            return
+        }
+        selectedUnit = unit
+        booking.plotId = unit.id
+        booking.plotNo = unit.unitNumber ?? ""
+        if unit.heldByMe == true {
+            prefillCustomerFromMap(phone: unit.holdCustomerPhone, name: unit.holdCustomerName)
+        }
+        // Offers are configured on the project, not on a plot. Put
+        // the cached project values back immediately on every plot
+        // change; the plot-prefill response can then refine them.
+        reapplySelectedProjectOffer()
+        showUnitPicker = false
+        plotPrefillTask?.cancel()
+        plotPrefillTask = Task {
+            await loadPlotPrefill(for: unit)
+        }
     }
 
     private var leadPickerSheet: some View {
@@ -2394,6 +2507,10 @@ struct BookingCreateView: View {
         guard let token = authStore.currentSession?.token else { return }
         staff = ((try? await HRConvexAPIService.listAllStaff(token: token)) ?? []).filter(\.isActive)
         applyOriginalStaffDefaults(seedStaffId: selectedLead?.assignedToStaffId)
+        // The reporting-chain fill needs the staff list (web parity).
+        if let activeVisitSource, !isMappedInternalExchange {
+            applyVisitSourceStaff(activeVisitSource)
+        }
     }
 
     @MainActor
@@ -3254,24 +3371,327 @@ struct BookingCreateView: View {
         while let id = cursor, !seen.contains(id), depth < 12 {
             seen.insert(id)
             guard let member = staffById[id] else { break }
-            if booking.originalTelecallerStaffId.isEmpty, member.matchesOriginalBookingRole(.telecaller) {
-                booking.originalTelecallerStaffId = member.id
-            }
-            if booking.originalBdoStaffId.isEmpty, member.matchesOriginalBookingRole(.bdo) {
-                booking.originalBdoStaffId = member.id
-            }
-            if booking.originalSeniorManagerStaffId.isEmpty, member.matchesOriginalBookingRole(.seniorManager) {
-                booking.originalSeniorManagerStaffId = member.id
-            }
-            if booking.originalGmStaffId.isEmpty, member.matchesOriginalBookingRole(.generalManager) {
-                booking.originalGmStaffId = member.id
-            }
-            if booking.originalAvpStaffId.isEmpty, member.matchesOriginalBookingRole(.avp) {
-                booking.originalAvpStaffId = member.id
+            // Each fill is recorded as automatic, so a later visit/source
+            // lookup may replace it (a hand pick is never replaced).
+            for field in [DirectBookingStaffField.telecaller, .bdo, .seniorManager, .generalManager, .avp]
+            where staffSelection(for: field).isEmpty && member.matchesOriginalBookingRole(field) {
+                setStaffSelection(member.id, for: field)
+                if let role = field.bookingSourceStaffRole {
+                    booking.sourcePrefill[role.rawValue] = BookingSourcePrefillEntry(
+                        value: member.id,
+                        priority: BookingSourceRules.leadPriority
+                    )
+                }
             }
             cursor = member.reportingTo?.directBookingNilIfBlank
             depth += 1
         }
+    }
+
+    // MARK: - Booking source auto-mapping (web parity)
+
+    private var isSuperAdmin: Bool {
+        authStore.currentSession?.user.role?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "super-admin"
+    }
+
+    /// Internal Exchange that carries the old booking: the source is not
+    /// auto-mapped and Send for approval does not wait for the lookup.
+    private var isMappedInternalExchange: Bool {
+        booking.bookingType == "INTERNAL EXCHANGE" && !booking.exchangeManualEntry
+    }
+
+    private var clientSourcePickerOptions: [String] {
+        BookingSourceRules.clientSourceOptions(serverOptions: clientSourceServerOptions, current: booking.clientSource)
+    }
+
+    private var isCampaignClientSource: Bool {
+        BookingSourceRules.isCampaignSource(booking.clientSource, campaignOptions: campaignOptions)
+    }
+
+    private var isClientSourceLocked: Bool {
+        BookingSourceRules.isSourceLocked(
+            hasVisitContext: sourceContext?.sourceSiteVisitId?.directBookingNilIfBlank != nil
+                || sourceContext?.sourceClientPlaceVisitId?.directBookingNilIfBlank != nil,
+            // This form has no lead passed in; a lead found by the phone
+            // lookup is not one (same as the web's linked lead).
+            hasPassedLead: false,
+            lookupClientSource: activeVisitSource?.clientSource,
+            isSuperAdmin: isSuperAdmin
+        )
+    }
+
+    /// What the lookup is for right now; nil when there is nothing to look up.
+    private var visitSourceLookupKey: BookingVisitSourceLookupKey? {
+        let phone = AppModuleFormatters.normalizePhone(booking.phone)
+        guard phone.count == 10, !isMappedInternalExchange else { return nil }
+        let leadId = selectedLead?.id
+        return BookingVisitSourceLookupKey(
+            customerPhone: phone,
+            leadId: BookingSourceRules.isConvexLeadId(leadId) ? leadId : nil,
+            svPhone: BookingSourceRules.differentSvMobile(
+                isAgainstSV: booking.isAgainstSV,
+                svMobileNo: booking.svMobileNo,
+                clientSource: booking.clientSource,
+                clientSourceMobile: booking.clientSourceMobile,
+                customerMobile: phone
+            ),
+            siteVisitId: sourceContext?.sourceSiteVisitId?.directBookingNilIfBlank,
+            cpVisitId: sourceContext?.sourceClientPlaceVisitId?.directBookingNilIfBlank
+        )
+    }
+
+    /// A source field the user edits by hand: marked so automatic fills
+    /// never replace it.
+    private func sourceFieldBinding(
+        _ key: String,
+        _ field: WritableKeyPath<DirectBookingDraft, String>,
+        uppercased: Bool = false
+    ) -> Binding<String> {
+        Binding(
+            get: { booking[keyPath: field] },
+            set: { newValue in
+                let value = uppercased ? newValue.uppercased() : newValue
+                guard value != booking[keyPath: field] else { return }
+                BookingSourceRules.markEdited(&booking.sourcePrefill, key: key, value: value)
+                booking[keyPath: field] = value
+            }
+        )
+    }
+
+    /// Client Source list for the chosen project; the static list (plus
+    /// Client Place (CP)) stays when the call fails.
+    @MainActor
+    private func loadClientSourceOptions() {
+        clientSourceOptionsTask?.cancel()
+        let projectId = booking.projectId.directBookingNilIfBlank
+        clientSourceOptionsTask = Task {
+            guard let token = authStore.currentSession?.token else { return }
+            do {
+                let result = try await MarketingConvexAPIService.getBookingClientSourceOptions(
+                    token: token,
+                    projectId: projectId
+                )
+                guard !Task.isCancelled, booking.projectId.directBookingNilIfBlank == projectId else { return }
+                clientSourceServerOptions = result.options
+                campaignOptions = result.campaignOptions ?? []
+            } catch {
+                guard !Task.isCancelled else { return }
+                clientSourceServerOptions = nil
+            }
+        }
+    }
+
+    /// Runs the visit/source lookup when what it depends on changed (or on
+    /// Retry). Typing is debounced; a stale reply is ignored.
+    @MainActor
+    private func scheduleVisitSourceLookup(force: Bool = false) {
+        guard let key = visitSourceLookupKey else {
+            visitSourceTask?.cancel()
+            visitSourceRequestedKey = nil
+            activeVisitSource = nil
+            isLoadingVisitSource = false
+            visitSourceLookupFailed = false
+            return
+        }
+        guard force || key != visitSourceRequestedKey else { return }
+        visitSourceTask?.cancel()
+        visitSourceRequestedKey = key
+        isLoadingVisitSource = true
+        visitSourceLookupFailed = false
+        visitSourceTask = Task {
+            await runVisitSourceLookup(key, debounce: !force)
+        }
+    }
+
+    private enum VisitSourceFetch {
+        case source(BookingVisitSource?)
+        case failed
+    }
+
+    private func fetchVisitSource(
+        token: String,
+        phone: String?,
+        leadId: String?,
+        siteVisitId: String?,
+        cpVisitId: String?
+    ) async -> VisitSourceFetch {
+        guard let phone else { return .source(nil) }
+        do {
+            return .source(try await MarketingConvexAPIService.getBookingVisitSource(
+                token: token,
+                phone: phone,
+                leadId: leadId,
+                siteVisitId: siteVisitId,
+                cpVisitId: cpVisitId
+            ))
+        } catch is BookingVisitSourceLookupFailure {
+            return .failed
+        } catch {
+            // 400 / 401 / 403: nothing to map; the form stays as it is.
+            return .source(nil)
+        }
+    }
+
+    @MainActor
+    private func runVisitSourceLookup(_ key: BookingVisitSourceLookupKey, debounce: Bool) async {
+        if debounce {
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        guard !Task.isCancelled else { return }
+        guard let token = authStore.currentSession?.token else {
+            isLoadingVisitSource = false
+            return
+        }
+        // A different SV mobile is looked up on its own with the visit ids;
+        // the customer lookup then goes without them (web parity).
+        let usesSvLookup = key.svPhone != nil
+        async let customer = fetchVisitSource(
+            token: token,
+            phone: key.customerPhone,
+            leadId: key.leadId,
+            siteVisitId: usesSvLookup ? nil : key.siteVisitId,
+            cpVisitId: usesSvLookup ? nil : key.cpVisitId
+        )
+        async let sv = fetchVisitSource(
+            token: token,
+            phone: key.svPhone,
+            leadId: nil,
+            siteVisitId: key.siteVisitId,
+            cpVisitId: key.cpVisitId
+        )
+        let (customerResult, svResult) = await (customer, sv)
+        guard !Task.isCancelled,
+              visitSourceRequestedKey == key,
+              visitSourceLookupKey?.customerPhone == key.customerPhone else { return }
+        isLoadingVisitSource = false
+        switch (customerResult, svResult) {
+        case (.failed, _), (_, .failed):
+            activeVisitSource = nil
+            visitSourceLookupFailed = true
+        case (.source(let customerSource), .source(let svSource)):
+            visitSourceLookupFailed = false
+            let active = usesSvLookup ? svSource : customerSource
+            activeVisitSource = active
+            if let active {
+                applyVisitSource(active, isDifferentSvMobile: usesSvLookup)
+            }
+        }
+    }
+
+    /// Web `activeVisitSource` effect: automatic values replace empty,
+    /// initial or earlier automatic values, never a hand edit.
+    @MainActor
+    private func applyVisitSource(_ source: BookingVisitSource, isDifferentSvMobile: Bool) {
+        guard !isMappedInternalExchange else { return }
+        applySourceField("clientSource", \.clientSource, source.clientSource ?? "")
+        applySourceField("clientSourceName", \.clientSourceName, BookingSourceRules.sourceName(
+            clientSource: source.clientSource,
+            svName: source.svName,
+            clientSourceName: source.clientSourceName
+        ))
+        applySourceField("clientSourceMobile", \.clientSourceMobile, BookingSourceRules.sourceMobile(
+            clientSource: source.clientSource,
+            svMobileNo: source.svMobileNo,
+            clientSourceMobile: source.clientSourceMobile
+        ))
+        applySourceField("secondaryCampaign", \.secondaryCampaign, source.secondaryCampaign ?? "")
+        booking.isAgainstSV = source.hasVisit && source.visitType == "site_visit"
+        if let svName = source.svName?.directBookingNilIfBlank,
+           booking.svName.directBookingNilIfBlank == nil || isDifferentSvMobile {
+            booking.svName = svName
+        }
+        if let svMobile = source.svMobileNo?.directBookingNilIfBlank,
+           booking.svMobileNo.directBookingNilIfBlank == nil {
+            booking.svMobileNo = AppModuleFormatters.normalizePhone(svMobile)
+        }
+        applyVisitSourceStaff(source)
+        Task { await applyVisitSourceProjectAndPlot(source, overwrite: isDifferentSvMobile) }
+    }
+
+    @MainActor
+    private func applySourceField(_ key: String, _ field: WritableKeyPath<DirectBookingDraft, String>, _ incoming: String) {
+        var prefill = booking.sourcePrefill
+        let current = booking[keyPath: field]
+        let next = BookingSourceRules.prefillValue(
+            &prefill,
+            key: key,
+            current: current,
+            incoming: incoming,
+            priority: BookingSourceRules.leadPriority,
+            replaceInitial: true
+        )
+        booking.sourcePrefill = prefill
+        if next != current { booking[keyPath: field] = next }
+    }
+
+    /// Original AVP / GM / Senior Manager / BDO / Telecaller: the lookup's
+    /// seeds, then the empty slots from their reporting chain.
+    @MainActor
+    private func applyVisitSourceStaff(_ source: BookingVisitSource) {
+        guard let original = source.originalStaff else { return }
+        let seeds = ([
+            .avp: original.avp,
+            .gm: original.gm,
+            .seniorManager: original.seniorManager,
+            .bdo: original.bdo,
+            .telecaller: original.telecaller
+        ] as [BookingSourceRules.StaffRole: String?]).compactMapValues { $0 }
+        let staffById = Dictionary(staff.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let defaults = BookingSourceRules.resolveOriginalStaffDefaults(
+            staff: staff.map { BookingSourceRules.StaffNode(id: $0.id, reportingTo: $0.reportingTo) },
+            seeds: seeds,
+            matches: { id, role in
+                staffById[id]?.matchesOriginalBookingRole(role.bookingStaffField) == true
+            }
+        )
+        var prefill = booking.sourcePrefill
+        for role in BookingSourceRules.StaffRole.allCases {
+            guard let incoming = defaults[role] else { continue }
+            let field = role.bookingStaffField
+            let current = staffSelection(for: field)
+            let next = BookingSourceRules.prefillValue(
+                &prefill,
+                key: role.rawValue,
+                current: current,
+                incoming: incoming,
+                priority: BookingSourceRules.visitPriority
+            )
+            if next != current { setStaffSelection(next, for: field) }
+        }
+        booking.sourcePrefill = prefill
+    }
+
+    /// Project / plot from the lookup when none is chosen yet (or always for
+    /// the SV-mobile lookup), through the usual selection so plot pricing
+    /// loads as it does for a hand pick.
+    @MainActor
+    private func applyVisitSourceProjectAndPlot(_ source: BookingVisitSource, overwrite: Bool) async {
+        guard let token = authStore.currentSession?.token else { return }
+        if let projectId = source.projectId,
+           booking.projectId.directBookingNilIfBlank == nil || (overwrite && booking.projectId != projectId) {
+            if projects.isEmpty { await loadProjects() }
+            var project = projects.first { $0.id == projectId }
+            if project == nil {
+                project = try? await MarketingConvexAPIService.getMarketingProject(token: token, id: projectId)
+            }
+            guard let project, activeVisitSource == source, !isMappedInternalExchange else { return }
+            if booking.projectId.directBookingNilIfBlank == nil || (overwrite && booking.projectId != projectId) {
+                selectProject(project)
+            }
+        }
+        guard let plotId = source.plotId,
+              let project = selectedProject,
+              source.projectId == nil || source.projectId == project.id,
+              booking.plotId.directBookingNilIfBlank == nil || (overwrite && booking.plotId != plotId),
+              let unit = try? await MarketingConvexAPIService.getInventoryUnit(token: token, id: plotId),
+              isAvailableForBooking(unit),
+              activeVisitSource == source,
+              selectedProject?.id == project.id,
+              booking.plotId.directBookingNilIfBlank == nil || (overwrite && booking.plotId != plotId),
+              !isMappedInternalExchange else { return }
+        selectUnit(unit)
     }
 
     private func scheduleHomeAddressGeocode() {
@@ -3323,6 +3743,18 @@ struct BookingCreateView: View {
 
     @MainActor
     private func submit(as saveAs: DirectBookingSaveAs) async {
+        // A failed or running visit/source lookup must not silently become a
+        // manual source. Save Draft stays available.
+        if saveAs == .confirmed,
+           let message = BookingSourceRules.approvalBlockMessage(
+               skipLookup: isMappedInternalExchange,
+               lookupFailed: visitSourceLookupFailed,
+               lookupRunning: isLoadingVisitSource
+           ) {
+            errorMessage = message
+            selectedTab = .bookingFinance
+            return
+        }
         booking.saveAs = saveAs
         let mobile = AppModuleFormatters.normalizePhone(booking.phone)
         let validation = saveAs == .draft
@@ -3345,7 +3777,8 @@ struct BookingCreateView: View {
                     selectedLead: selectedLead,
                     selectedProject: selectedProject,
                     selectedUnit: selectedUnit,
-                    sourceContext: sourceContext
+                    sourceContext: sourceContext,
+                    isCampaignClientSource: isCampaignClientSource
                 )
             )
             await syncLinkedLeadAfterBooking(token: token)
@@ -3830,6 +4263,11 @@ struct BookingCreateView: View {
         selectedLead = nil
         matchedClient = nil
         leadMatches = []
+        visitSourceTask?.cancel()
+        visitSourceRequestedKey = nil
+        activeVisitSource = nil
+        isLoadingVisitSource = false
+        visitSourceLookupFailed = false
         if let initialProject {
             booking.projectId = initialProject.id
             booking.projectName = initialProject.name ?? ""
@@ -3858,6 +4296,8 @@ struct BookingCreateView: View {
                 await loadPlotPrefill(for: initialUnit)
             }
         }
+        loadClientSourceOptions()
+        scheduleVisitSourceLookup()
     }
 
     private var draftStorageKey: String {
@@ -4084,6 +4524,42 @@ private enum DirectBookingTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// What the visit/source lookup depends on; a new value runs it again.
+private struct BookingVisitSourceLookupKey: Equatable {
+    let customerPhone: String
+    let leadId: String?
+    /// The SV mobile when Against SV is on and it differs from the customer's.
+    let svPhone: String?
+    let siteVisitId: String?
+    let cpVisitId: String?
+}
+
+private extension BookingSourceRules.StaffRole {
+    var bookingStaffField: DirectBookingStaffField {
+        switch self {
+        case .avp: .avp
+        case .gm: .generalManager
+        case .seniorManager: .seniorManager
+        case .bdo: .bdo
+        case .telecaller: .telecaller
+        }
+    }
+}
+
+private extension DirectBookingStaffField {
+    /// The original staff slot this field fills (nil for the discount approver).
+    var bookingSourceStaffRole: BookingSourceRules.StaffRole? {
+        switch self {
+        case .avp: .avp
+        case .generalManager: .gm
+        case .seniorManager: .seniorManager
+        case .bdo: .bdo
+        case .telecaller: .telecaller
+        case .discountApprover: nil
+        }
+    }
+}
+
 private enum DirectBookingStaffField: String, Identifiable {
     case avp
     case generalManager
@@ -4276,6 +4752,11 @@ private struct DirectBookingDraft: Codable, Equatable, Sendable {
     var clientSource = ""
     var clientSourceName = ""
     var clientSourceMobile = ""
+    var secondaryCampaign = ""
+    /// Automatic vs hand-edited source / original staff values (web
+    /// `automaticSourcePrefill`), kept with the draft so a restored hand edit
+    /// still wins over the lookup.
+    var sourcePrefill: [String: BookingSourcePrefillEntry] = [:]
     var referralBenefit = ""
     var isAgainstSV = true
     var svName = ""
@@ -4530,7 +5011,8 @@ private struct DirectBookingDraft: Codable, Equatable, Sendable {
         selectedLead: TelecallerLeadSearchData?,
         selectedProject: MarketingProject?,
         selectedUnit: InventoryUnit?,
-        sourceContext: BookingSourceContext? = nil
+        sourceContext: BookingSourceContext? = nil,
+        isCampaignClientSource: Bool = false
     ) -> CreateBookingRequest {
         let cost = Double(bookingCost)
         let advance = Double(advanceAmount)
@@ -4601,6 +5083,7 @@ private struct DirectBookingDraft: Codable, Equatable, Sendable {
             clientSource: clientSource.directBookingNilIfBlank,
             clientSourceName: clientSourceName.directBookingNilIfBlank,
             clientSourceMobile: clientSourceMobile.directBookingNilIfBlank,
+            secondaryCampaign: isCampaignClientSource ? secondaryCampaign.directBookingNilIfBlank : nil,
             referralBenefit: referralBenefit.directBookingNilIfBlank,
             bookingCost: cost,
             guidelineValue: Double(guidelineValue),
