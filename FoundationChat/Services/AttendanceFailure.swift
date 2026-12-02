@@ -46,8 +46,13 @@ nonisolated enum AttendanceAlreadyRecorded: Equatable, Sendable {
 /// replaced with a plain instruction. Android: `AttendanceFailure.serverMessage`.
 nonisolated enum AttendanceFailureText {
     static let unconfirmed = "Could not confirm your punch. Check today's attendance before trying again. Contact HR if it is still missing."
+    /// Android `AttendanceFailure.SERVER_BUSY` (MMS-341).
+    static let serverBusy = "The server is busy right now, so this punch wasn't recorded. Try again in a minute."
 
     static func userFacing(_ message: String?) -> String {
+        // The backend platform describing its own limits ("Too many concurrent
+        // requests … upgrade to Convex Pro") is not for staff: say it plainly.
+        if let message, isInfrastructure(message) { return serverBusy }
         if let already = AttendanceAlreadyRecorded.from(message) {
             let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return isDiagnostic(trimmed) ? already.message : trimmed
@@ -55,6 +60,12 @@ nonisolated enum AttendanceFailureText {
         guard let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty, trimmed.count <= 400, !isDiagnostic(trimmed) else { return unconfirmed }
         return trimmed
+    }
+
+    /// Same list as `FloaterText.isInfrastructureText` / Android `ApiErrors.isInfrastructureText`.
+    private static func isInfrastructure(_ text: String) -> Bool {
+        let pattern = #"too many concurrent requests|upgrade to convex|function execution timed out|too many system operations|your request couldn'?t be completed"#
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     private static func isDiagnostic(_ text: String) -> Bool {
