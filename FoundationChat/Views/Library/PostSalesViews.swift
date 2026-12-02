@@ -38,6 +38,14 @@ struct CollectionsView: View {
         )
     }
 
+    /// True when the signed-in user entered this collection.
+    private func isOwnCollection(_ collection: CustomerCollectionRow) -> Bool {
+        guard let collector = collection.collectedByStaffId?.trimmingCharacters(in: .whitespaces),
+              !collector.isEmpty,
+              let user = authStore.currentSession?.user else { return false }
+        return collector == user._id || collector == user.staffId
+    }
+
     private var cacheKey: String {
         let staffId = authStore.viewer?.subject ?? authStore.currentSession?.user._id ?? "anonymous"
         return "postsales.collections.my.\(staffId)"
@@ -173,10 +181,17 @@ struct CollectionsView: View {
                         CollectionRowCard(
                             collection: collection,
                             onProof: { await openProof(collection) },
-                            onRectify: collection.isRejected ? { rectifyingCollection = collection } : nil,
+                            // Re-submit / Edit amount only on rows this user entered
+                            // (mirrors Android). The list is booking-based, so it
+                            // also shows collections other people entered on the
+                            // user's bookings, and the server only lets the
+                            // collector correct a row.
+                            onRectify: (collection.isRejected && isOwnCollection(collection))
+                                ? { rectifyingCollection = collection }
+                                : nil,
                             // Own still-pending row — correct a wrong amount before
                             // Accounts acts on it (mirrors Android "Edit amount").
-                            onEdit: (!collection.isRejected && collection.isPendingVerification)
+                            onEdit: (!collection.isRejected && collection.isPendingVerification && isOwnCollection(collection))
                                 ? { editingCollection = collection }
                                 : nil
                         )
