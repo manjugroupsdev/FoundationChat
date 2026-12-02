@@ -710,6 +710,105 @@ struct BookingPaymentScheduleItem: Codable, Equatable, Sendable {
     let dueDate: String
 }
 
+/// GET /api/bookings/visit-source: the web booking form's source
+/// auto-mapping (bookings.getVisitSourceByPhone). Every field is read
+/// leniently so an unexpected value never turns into a failed lookup.
+struct BookingVisitSource: Decodable, Equatable, Sendable {
+    let hasVisit: Bool
+    let visitType: String?
+    let siteVisitId: String?
+    let cpVisitId: String?
+    let leadId: String?
+    let projectId: String?
+    let projectName: String?
+    let plotId: String?
+    let plotNo: String?
+    let visitDate: String?
+    let clientSource: String?
+    let clientSourceName: String?
+    let clientSourceMobile: String?
+    let primaryCampaign: String?
+    let secondaryCampaign: String?
+    let lmoName: String?
+    let handledByName: String?
+    let svName: String?
+    let svMobileNo: String?
+    let originalStaff: OriginalStaff?
+
+    struct OriginalStaff: Decodable, Equatable, Sendable {
+        let avp: String?
+        let gm: String?
+        let seniorManager: String?
+        let bdo: String?
+        let telecaller: String?
+
+        enum CodingKeys: String, CodingKey {
+            case avp, gm, seniorManager, bdo, telecaller
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            avp = c.bookingVisitSourceString(.avp)
+            gm = c.bookingVisitSourceString(.gm)
+            seniorManager = c.bookingVisitSourceString(.seniorManager)
+            bdo = c.bookingVisitSourceString(.bdo)
+            telecaller = c.bookingVisitSourceString(.telecaller)
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hasVisit, visitType, siteVisitId, cpVisitId, leadId, projectId, projectName, plotId, plotNo
+        case visitDate, clientSource, clientSourceName, clientSourceMobile, primaryCampaign, secondaryCampaign
+        case lmoName, handledByName, svName, svMobileNo, originalStaff
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hasVisit = (try? c.decodeIfPresent(Bool.self, forKey: .hasVisit)) ?? false
+        visitType = c.bookingVisitSourceString(.visitType)
+        siteVisitId = c.bookingVisitSourceString(.siteVisitId)
+        cpVisitId = c.bookingVisitSourceString(.cpVisitId)
+        leadId = c.bookingVisitSourceString(.leadId)
+        projectId = c.bookingVisitSourceString(.projectId)
+        projectName = c.bookingVisitSourceString(.projectName)
+        plotId = c.bookingVisitSourceString(.plotId)
+        plotNo = c.bookingVisitSourceString(.plotNo)
+        visitDate = c.bookingVisitSourceString(.visitDate)
+        clientSource = c.bookingVisitSourceString(.clientSource)
+        clientSourceName = c.bookingVisitSourceString(.clientSourceName)
+        clientSourceMobile = c.bookingVisitSourceString(.clientSourceMobile)
+        primaryCampaign = c.bookingVisitSourceString(.primaryCampaign)
+        secondaryCampaign = c.bookingVisitSourceString(.secondaryCampaign)
+        lmoName = c.bookingVisitSourceString(.lmoName)
+        handledByName = c.bookingVisitSourceString(.handledByName)
+        svName = c.bookingVisitSourceString(.svName)
+        svMobileNo = c.bookingVisitSourceString(.svMobileNo)
+        originalStaff = try? c.decodeIfPresent(OriginalStaff.self, forKey: .originalStaff)
+    }
+}
+
+/// GET /api/bookings/client-source-options: the web's Client Source list
+/// and the campaigns (for the Platform / Secondary field).
+struct BookingClientSourceOptions: Decodable, Sendable {
+    let success: Bool
+    let options: [String]?
+    let campaignOptions: [String]?
+    let error: String?
+}
+
+private extension KeyedDecodingContainer {
+    /// A string, or a number written as text; anything else reads as nil.
+    func bookingVisitSourceString(_ key: Key) -> String? {
+        if let value = try? decodeIfPresent(String.self, forKey: key) {
+            return value.isEmpty ? nil : value
+        }
+        if let value = try? decodeIfPresent(Double.self, forKey: key) {
+            return value.rounded() == value ? String(Int64(value)) : String(value)
+        }
+        return nil
+    }
+}
+
 struct CreateBookingRequest: Encodable, Sendable {
     let clientName: String
     let mobileNumber: String
@@ -757,6 +856,8 @@ struct CreateBookingRequest: Encodable, Sendable {
     let clientSource: String?
     let clientSourceName: String?
     let clientSourceMobile: String?
+    /// Platform / Secondary campaign (META, GOOGLE, ...); campaign sources only.
+    let secondaryCampaign: String?
     let referralBenefit: String?
     let bookingCost: Double?
     let guidelineValue: Double?
@@ -906,6 +1007,7 @@ struct CreateBookingRequest: Encodable, Sendable {
         clientSource: String? = nil,
         clientSourceName: String? = nil,
         clientSourceMobile: String? = nil,
+        secondaryCampaign: String? = nil,
         referralBenefit: String? = nil,
         bookingCost: Double? = nil,
         guidelineValue: Double? = nil,
@@ -1052,6 +1154,7 @@ struct CreateBookingRequest: Encodable, Sendable {
         self.clientSource = clientSource
         self.clientSourceName = clientSourceName
         self.clientSourceMobile = clientSourceMobile
+        self.secondaryCampaign = secondaryCampaign
         self.referralBenefit = referralBenefit
         self.bookingCost = bookingCost
         self.guidelineValue = guidelineValue

@@ -45,5 +45,6 @@ run CpListBusyRulesTests FoundationChat/Services/CpListBusyRules.swift
 run PunchPlaceLabelTests FoundationChat/Services/PunchPlaceLabel.swift
 run SvFlowRulesTests FoundationChat/Utilities/SvFlowRules.swift
 run BookingLayoutRulesTests FoundationChat/Utilities/BookingLayoutRules.swift
+run BookingSourceRulesTests FoundationChat/Utilities/BookingSourceRules.swift
 run DictationTranscriptTests FoundationChat/Services/VisitAudio/DictationTranscript.swift
-echo "All 26 standalone mobile helper harnesses passed. Not a native archive or iPhone UI test."
+echo "All 27 standalone mobile helper harnesses passed. Not a native archive or iPhone UI test."
