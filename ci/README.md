@@ -5,7 +5,8 @@ Team: `WLMZ5G3G5G`. App Store Connect app: `6760779940`.
 
 Pushes to `darx` run `.github/workflows/ios-internal-testflight.yml`:
 
-1. GitHub-hosted Apple Silicon macOS 26, Xcode 26.3.
+1. Standard GitHub-hosted Intel macOS 26, Xcode 26.3. The architecture guard
+   matches the runner label; native validation still precedes signing/upload.
 2. CI safety tests, the existing 15 Swift helper harnesses, locked package
    resolution, and a native Release simulator build without signing.
 3. A separate, dependent job validates credentials, archives with an existing
