@@ -7,7 +7,7 @@ struct AttendanceReviewView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var filter = AttendanceReviewFilter()
-    @State private var selectedRecord: ConvexAttendanceRecord?
+    @State private var selectedRecord: AttendancePunchLogSelection?
     @State private var approvingRecord: ConvexAttendanceRecord?
     @State private var overridePrompt: ApprovalOverridePrompt?
     @State private var rejectingRecord: ConvexAttendanceRecord?
@@ -78,8 +78,9 @@ struct AttendanceReviewView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
-        .sheet(item: $selectedRecord) { record in
-            PunchLogSheet(record: record)
+        .sheet(item: $selectedRecord) { selection in
+            PunchLogSheet(record: selection.record, viewer: selection.viewer, isMyAttendance: false)
+                .id(selection.id)
                 .appLibraryNativeSheet([.medium, .large])
         }
         .confirmationDialog("Approve as", isPresented: Binding(
@@ -200,7 +201,10 @@ struct AttendanceReviewView: View {
             }
 
             Button {
-                selectedRecord = record
+                guard let session = authStore.currentSession else { return }
+                selectedRecord = AttendancePunchLogSelection(record: record,
+                    viewer: AttendancePunchLogRead.Viewer(staffID: session.user._id,
+                        token: session.token, backend: AppConfig.baseURL), isMyAttendance: false)
             } label: {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(formattedDate(record.date) ?? record.date ?? "-")

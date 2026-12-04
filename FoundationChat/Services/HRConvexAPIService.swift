@@ -173,6 +173,7 @@ enum HRConvexAPIService {
 
     private struct LeavesListResponse: Decodable, Sendable {
         let success: Bool; let total: Int?; let leaves: [ConvexLeave]?; let error: String?
+        let nextCursor: String?; let hasMore: Bool?
     }
 
     private struct LeaveBalanceResponse: Decodable, Sendable {
@@ -229,6 +230,7 @@ enum HRConvexAPIService {
         ])
         let data = try await get(path: "/api/hr/leaves/my\(suffix)", token: token)
         let wrapper = try await decode(LeavesListResponse.self, from: data)
+        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Unable to load leaves") }
         return wrapper.leaves ?? []
     }
 
@@ -237,10 +239,32 @@ enum HRConvexAPIService {
         if let staffId { path += "&staffId=\(staffId)" }
         let data = try await get(path: path, token: token)
         let wrapper = try await decode(LeaveBalanceResponse.self, from: data)
+        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Unable to load leave balance") }
         guard let balance = wrapper.balance else {
             throw HRConvexAPIError.unexpected("No balance data")
         }
         return balance
+    }
+
+    static func getMyLeavesPage(token: String, fromDate: String?, toDate: String?, status: String?,
+                                leaveType: String?, cursor: String?) async throws -> HRReadPage<ConvexLeave> {
+        let suffix = querySuffix(["fromDate": fromDate, "toDate": toDate, "status": status,
+            "leaveType": leaveType, "pageSize": "100", "cursor": cursor])
+        let data = try await get(path: "/api/hr/leaves/my" + suffix, token: token)
+        let response = try await decode(LeavesListResponse.self, from: data)
+        guard response.success, let rows = response.leaves else { throw HRConvexAPIError.server(response.error ?? "Unable to load leaves") }
+        return HRReadPage(rows: rows, nextCursor: response.nextCursor, hasMore: response.hasMore == true)
+    }
+
+    static func getLeaveApprovalsPage(token: String, all: Bool, staffId: String?, fromDate: String?,
+                                      toDate: String?, status: String?, leaveType: String?, cursor: String?) async throws -> HRReadPage<ConvexLeave> {
+        let suffix = querySuffix(["teamOnly": all ? nil : "true", "staffId": staffId,
+            "fromDate": fromDate, "toDate": toDate, "status": status, "leaveType": leaveType,
+            "pageSize": "100", "cursor": cursor])
+        let data = try await get(path: "/api/hr/leaves/pending-approvals" + suffix, token: token)
+        let response = try await decode(LeavesListResponse.self, from: data)
+        guard response.success, let rows = response.leaves else { throw HRConvexAPIError.server(response.error ?? "Unable to load leave reviews") }
+        return HRReadPage(rows: rows, nextCursor: response.nextCursor, hasMore: response.hasMore == true)
     }
 
     static func getPendingLeaveApprovals(
@@ -277,6 +301,7 @@ enum HRConvexAPIService {
             : nil
         let data = try await dataRequest
         let wrapper = try await decode(LeavesListResponse.self, from: data)
+        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Unable to load leave reviews") }
         let leaves = wrapper.leaves ?? []
         guard let directTeamIds = try await directTeamRequest else { return leaves }
         return leaves.filter {
@@ -343,8 +368,8 @@ enum HRConvexAPIService {
     static func getCompOffCredits(token: String) async throws -> [ConvexCompOffCredit] {
         let data = try await get(path: "/api/hr/compoff/credits", token: token)
         let wrapper = try await decode(CompOffCreditsResponse.self, from: data)
-        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Failed to load comp-off credits") }
-        return wrapper.credits ?? []
+        guard wrapper.success, let credits = wrapper.credits else { throw HRConvexAPIError.server(wrapper.error ?? "Failed to load comp-off credits") }
+        return credits
     }
 
     static func applyCompOff(
@@ -376,6 +401,7 @@ enum HRConvexAPIService {
 
     private struct PermissionsListResponse: Decodable, Sendable {
         let success: Bool; let total: Int?; let permissions: [ConvexPermission]?; let error: String?
+        let nextCursor: String?; let hasMore: Bool?
     }
 
     private struct PermissionUsageResponse: Decodable, Sendable {
@@ -408,6 +434,7 @@ enum HRConvexAPIService {
         ])
         let data = try await get(path: path, token: token)
         let wrapper = try await decode(PermissionsListResponse.self, from: data)
+        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Unable to load permissions") }
         return wrapper.permissions ?? []
     }
 
@@ -443,6 +470,7 @@ enum HRConvexAPIService {
             : nil
         let data = try await dataRequest
         let wrapper = try await decode(PermissionsListResponse.self, from: data)
+        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Unable to load permission reviews") }
         let permissions = wrapper.permissions ?? []
         guard let directTeamIds = try await directTeamRequest else { return permissions }
         return permissions.filter {
@@ -458,6 +486,26 @@ enum HRConvexAPIService {
         }
     }
 
+    static func getPermissionsPage(token: String, staffId: String, fromDate: String?, toDate: String?,
+                                    status: String?, cursor: String?) async throws -> HRReadPage<ConvexPermission> {
+        let suffix = querySuffix(["staffId": staffId, "fromDate": fromDate, "toDate": toDate,
+            "status": status, "pageSize": "100", "cursor": cursor])
+        let data = try await get(path: "/api/hr/permissions" + suffix, token: token)
+        let response = try await decode(PermissionsListResponse.self, from: data)
+        guard response.success, let rows = response.permissions else { throw HRConvexAPIError.server(response.error ?? "Unable to load permissions") }
+        return HRReadPage(rows: rows, nextCursor: response.nextCursor, hasMore: response.hasMore == true)
+    }
+
+    static func getPermissionApprovalsPage(token: String, all: Bool, staffId: String?, fromDate: String?,
+                                           toDate: String?, status: String?, cursor: String?) async throws -> HRReadPage<ConvexPermission> {
+        let suffix = querySuffix(["all": all ? "true" : nil, "staffId": staffId, "fromDate": fromDate,
+            "toDate": toDate, "status": status, "pageSize": "100", "cursor": cursor])
+        let data = try await get(path: "/api/hr/permissions/pending-approvals" + suffix, token: token)
+        let response = try await decode(PermissionsListResponse.self, from: data)
+        guard response.success, let rows = response.permissions else { throw HRConvexAPIError.server(response.error ?? "Unable to load permission reviews") }
+        return HRReadPage(rows: rows, nextCursor: response.nextCursor, hasMore: response.hasMore == true)
+    }
+
     static func getMonthlyPermissionUsage(
         token: String, year: Int, month: Int, staffId: String? = nil
     ) async throws -> ConvexPermissionUsage {
@@ -465,6 +513,7 @@ enum HRConvexAPIService {
         if let staffId { path += "&staffId=\(staffId)" }
         let data = try await get(path: path, token: token)
         let wrapper = try await decode(PermissionUsageResponse.self, from: data)
+        guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Unable to load permission usage") }
         return ConvexPermissionUsage(
             usedHours: wrapper.usedHours,
             limitHours: wrapper.limitHours,
@@ -731,10 +780,22 @@ enum HRConvexAPIService {
     }
 
     static func getDaySessions(token: String, date: String, staffId: String? = nil) async throws -> ConvexDaySessionsResponse {
-        var path = "/api/hr/attendance/day-sessions?date=\(date)"
-        if let staffId { path += "&staffId=\(staffId)" }
+        let path: String
+        if let staffId {
+            guard let target = AttendancePunchLogRead.Target(staffID: staffId, date: date) else {
+                throw HRConvexAPIError.unexpected("Punch logs are unavailable for this selection.")
+            }
+            path = target.path
+        } else {
+            var parts = URLComponents()
+            parts.path = "/api/hr/attendance/day-sessions"
+            parts.queryItems = [URLQueryItem(name: "date", value: date)]
+            guard let ownPath = parts.string else { throw HRConvexAPIError.badURL }
+            path = ownPath
+        }
         let data = try await get(path: path, token: token)
         let wrapper = try await decode(DaySessionsResponse.self, from: data)
+        try AttendancePunchLogRead.requireSuccess(wrapper.success)
         return ConvexDaySessionsResponse(
             sessions: wrapper.sessions,
             cumulativeMinutes: wrapper.cumulativeMinutes,

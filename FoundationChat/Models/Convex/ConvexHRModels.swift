@@ -26,6 +26,13 @@ struct ConvexLeave: Codable, Identifiable, Equatable, Sendable {
     let isHalfDay: Bool?
     let halfDaySession: String?
     let halfDayType: String?
+    var approvalHistory: [ConvexLeaveApprovalStep]? = nil
+
+    var accessRow: HRRequestAccess.Row {
+        HRRequestAccess.Row(owner: staffId, status: status, pendingWith: pendingWithStaffId,
+            currentApprover: currentApproverId, reportingTo: reportingToId, startsOn: fromDate,
+            hasApprovedStep: approvalHistory?.contains { $0.action == "approved" } == true)
+    }
 
     var id: String { _id }
 
@@ -55,6 +62,8 @@ struct ConvexLeave: Codable, Identifiable, Equatable, Sendable {
         }
     }
 }
+
+struct ConvexLeaveApprovalStep: Codable, Equatable, Sendable { let action: String? }
 
 struct ConvexLeaveBalance: Codable, Equatable, Sendable {
     let casual: Double?
@@ -114,6 +123,11 @@ struct ConvexPermission: Codable, Identifiable, Equatable, Sendable {
     // stuck on "--" because the real payload key is `hours`.
     let hours: Double?
     let durationMinutes: Int?
+
+    var accessRow: HRRequestAccess.Row {
+        HRRequestAccess.Row(owner: staffId, status: status, pendingWith: pendingWithStaffId,
+            currentApprover: currentApproverId, reportingTo: reportingToId)
+    }
 
     var id: String { _id }
 

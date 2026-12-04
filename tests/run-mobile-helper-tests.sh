@@ -6,6 +6,7 @@ if ! command -v swiftc >/dev/null && [ -f "$HOME/.local/share/swiftly/env.sh" ];
     . "$HOME/.local/share/swiftly/env.sh"
 fi
 OUT=$(mktemp -d)
+RUNS=0
 trap 'rm -f "$OUT"/*; rmdir "$OUT"' EXIT
 run() {
     local test="$1"
@@ -16,6 +17,7 @@ run() {
     else
         "$OUT/$test"
     fi
+    RUNS=$((RUNS + 1))
 }
 run HRAttendanceReadSharingTests FoundationChat/Services/HRAttendanceReadSharing.swift
 run ScreenReadRefreshTests FoundationChat/Services/ScreenReadRefreshPolicy.swift
@@ -27,6 +29,10 @@ run MobileTelemetryPolicyTests FoundationChat/Services/MobileTelemetryPolicy.swi
 run MobileTelemetryTransportTests FoundationChat/Services/MobileTelemetryTransport.swift FoundationChat/Services/MobileTelemetryPolicy.swift FoundationChat/Services/MobilePostHogConfig.swift
 run AttendanceFailureTests FoundationChat/Services/AttendanceFailure.swift
 run AttendanceSessionRulesTests FoundationChat/Services/AttendanceSessionRules.swift
+run AttendancePunchLogReadTests FoundationChat/Services/AttendancePunchLogRead.swift
+run HRPagedFeedTests FoundationChat/Services/HRPagedFeed.swift
+run HRRequestAccessTests FoundationChat/Services/HRRequestAccess.swift FoundationChat/Services/HRApplyAvailability.swift
+run HRApplicationDayRulesTests FoundationChat/Services/HRApplicationDayRules.swift
 run PermissionLimitMessageTests FoundationChat/Services/PermissionLimitMessage.swift
 # HRApplicationSupport/shift tests depend on app-only HR/Floater types; those
 # sources are checked in the full SDK build, not replaced with test stubs here.
@@ -47,4 +53,4 @@ run SvFlowRulesTests FoundationChat/Utilities/SvFlowRules.swift
 run BookingLayoutRulesTests FoundationChat/Utilities/BookingLayoutRules.swift
 run BookingSourceRulesTests FoundationChat/Utilities/BookingSourceRules.swift
 run DictationTranscriptTests FoundationChat/Services/VisitAudio/DictationTranscript.swift
-echo "All 27 standalone mobile helper harnesses passed. Not a native archive or iPhone UI test."
+echo "All $RUNS standalone mobile helper harnesses passed. Not a native archive or iPhone UI test."

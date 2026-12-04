@@ -41,7 +41,7 @@ enum HRApplicationSupport {
     /// Leave and permission are for today or later; a day before today is
     /// not selectable and is refused on submit (the server refuses it too).
     static func isPastDay(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> Bool {
-        calendar.startOfDay(for: date) < calendar.startOfDay(for: now)
+        HRApplicationDayRules.isPast(date, now: now, pickerZone: calendar.timeZone)
     }
     static func apiDate(_ date: Date, timeZone: TimeZone = .current) -> String {
         formatter("yyyy-MM-dd", timeZone: timeZone).string(from: date)

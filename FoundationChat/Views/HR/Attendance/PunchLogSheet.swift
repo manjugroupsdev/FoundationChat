@@ -1,16 +1,35 @@
 import SwiftUI
 
+struct AttendancePunchLogSelection: Identifiable {
+    let id = UUID()
+    let record: ConvexAttendanceRecord
+    let viewer: AttendancePunchLogRead.Viewer?
+    let isMyAttendance: Bool
+}
+
 struct PunchLogSheet: View {
     @Environment(AuthStore.self) private var authStore
+    @Environment(\.dismiss) private var dismiss
 
     let record: ConvexAttendanceRecord
+    let viewer: AttendancePunchLogRead.Viewer?
+    let isMyAttendance: Bool
 
     @State private var entries: [PunchLogEntry] = []
-    @State private var isLoading = false
+    @State private var isLoading = true
+    @State private var loadedMinutes: Int?
     @State private var errorMessage: String?
+    @State private var hasLoaded = false
+
+    private var isCurrentViewer: Bool {
+        viewer?.matches(staffID: authStore.currentSession?.user._id,
+            token: authStore.currentSession?.token, backend: AppConfig.baseURL) == true
+    }
 
     private var displayEntries: [PunchLogEntry] {
-        entries.isEmpty ? fallbackEntries : entries
+        guard isCurrentViewer else { return [] }
+        if hasLoaded { return entries }
+        return isMyAttendance && errorMessage == nil ? fallbackEntries : []
     }
 
     private var fallbackEntries: [PunchLogEntry] {
@@ -62,7 +81,7 @@ struct PunchLogSheet: View {
                     }
                 }
 
-                if displayEntries.isEmpty && !isLoading {
+                if displayEntries.isEmpty && !isLoading && errorMessage == nil {
                     ContentUnavailableView(
                         "No Punch Logs",
                         systemImage: "clock.badge.questionmark",
@@ -87,6 +106,8 @@ struct PunchLogSheet: View {
             .task(id: record.id) {
                 await loadPunchLogs()
             }
+            .onChange(of: authStore.currentSession?.token) { _, _ in dismiss() }
+            .onChange(of: authStore.currentSession?.user._id) { _, _ in dismiss() }
         }
     }
 
@@ -104,7 +125,7 @@ struct PunchLogSheet: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text(record.totalHoursFormatted)
+                    Text(loadedMinutes.map { "\($0 / 60)h \($0 % 60)m" } ?? record.totalHoursFormatted)
                         .font(.headline)
                     Text("\(displayEntries.count) session\(displayEntries.count == 1 ? "" : "s")")
                         .font(.caption)
@@ -211,24 +232,34 @@ struct PunchLogSheet: View {
 
     @MainActor
     private func loadPunchLogs() async {
-        guard let token = authStore.currentSession?.token,
-              let date = record.date?.nilIfBlank else { return }
+        // My rows may omit staffId on older servers. Only that explicit My
+        // context may use the authenticated owner; Team/All must keep row ID.
+        let staffID = isMyAttendance ? (record.staffId?.nilIfBlank ?? authStore.currentSession?.user._id) : record.staffId
+        guard isCurrentViewer, let token = authStore.currentSession?.token,
+              let target = AttendancePunchLogRead.Target(staffID: staffID, date: record.date) else {
+            isLoading = false
+            errorMessage = "Punch logs are unavailable for this selection. Please reopen Attendance."
+            return
+        }
 
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
 
         do {
-            let response = try await HRConvexAPIService.getDaySessions(
-                token: token,
-                date: date,
-                staffId: record.staffId
-            )
-            entries = (response.sessions ?? []).enumerated().map { index, session in
-                PunchLogEntry(session: session, index: index, date: date)
+            let response = try await AttendancePunchLogRead.read(isCurrent: { isCurrentViewer }) {
+                try await HRConvexAPIService.getDaySessions(token: token, date: target.date, staffId: target.staffID)
             }
+            entries = (response.sessions ?? []).enumerated().map { index, session in
+                PunchLogEntry(session: session, index: index, date: target.date)
+            }
+            loadedMinutes = response.cumulativeMinutes
+            hasLoaded = true
+        } catch is CancellationError {
+            if !isCurrentViewer { dismiss() }
         } catch {
-            errorMessage = error.localizedDescription
+            if isCurrentViewer { errorMessage = error.localizedDescription }
+            else { dismiss() }
         }
     }
 
@@ -367,6 +398,8 @@ private extension String {
             fineAmount: nil,
             lateFineDeduction: nil,
             otherFines: nil
-        )
+        ),
+        viewer: nil,
+        isMyAttendance: true
     )
 }

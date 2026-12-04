@@ -12,6 +12,12 @@ struct ApplyPermissionView: View {
     @State private var draftToTime = Date().addingTimeInterval(3600)
     @State private var reason = ""
     @State private var isSubmitting = false
+    @State private var formToken: String?
+    @State private var formStaffID: String?
+    private var isCurrentForm: Bool {
+        formToken != nil && formStaffID != nil && authStore.currentSession?.token == formToken &&
+            authStore.currentSession?.user._id == formStaffID
+    }
     @State private var errorMessage: String?
     @State private var showDatePicker = false
     @State private var showDurationPicker = false
@@ -45,7 +51,8 @@ struct ApplyPermissionView: View {
                         icon: "calendar",
                         topPadding: 22
                     ) {
-                        draftDate = max(selectedDate ?? Date(), Calendar.current.startOfDay(for: Date()))
+                        let today = HRApplicationDayRules.startOfToday()
+                        draftDate = max(selectedDate ?? today, today)
                         showDatePicker = true
                     }
 
@@ -117,7 +124,15 @@ struct ApplyPermissionView: View {
                 .presentationDragIndicator(.visible)
             }
         }
-        .task(id: "\(selectedDateKey ?? "")|\(shiftRefreshID)") { await loadShift() }
+        .task(id: "\(selectedDateKey ?? "")|\(shiftRefreshID)") {
+            if formToken == nil {
+                formToken = authStore.currentSession?.token
+                formStaffID = authStore.currentSession?.user._id
+            }
+            await loadShift()
+        }
+        .onChange(of: authStore.currentSession?.token) { _, _ in dismiss() }
+        .onChange(of: authStore.currentSession?.user._id) { _, _ in dismiss() }
         .appFormActivity()
     }
 
@@ -164,6 +179,7 @@ struct ApplyPermissionView: View {
     }
 
     private func loadShift() async {
+        guard isCurrentForm else { return }
         shiftTiming = nil
         shiftDateKey = nil
         shiftError = nil
@@ -172,16 +188,16 @@ struct ApplyPermissionView: View {
         isShiftLoading = false
         guard let session = authStore.currentSession, let dateKey = selectedDateKey, let date = selectedDate else { return }
         isShiftLoading = true
-        defer { if !Task.isCancelled { isShiftLoading = false } }
+        defer { if !Task.isCancelled && isCurrentForm { isShiftLoading = false } }
         do {
             let response = try await HRConvexAPIService.getTodayShift(
-                token: session.token, staffId: session.user.staffId ?? session.user._id, date: dateKey
+                token: session.token, staffId: session.user._id, date: dateKey
             )
             try Task.checkCancellation()
             guard response.success == true, response.date == nil || response.date == dateKey else {
                 throw HRConvexAPIError.server("Could not load the selected day's shift.")
             }
-            guard selectedDateKey == dateKey else { return }
+            guard isCurrentForm, selectedDateKey == dateKey else { return }
             let weekday = Calendar(identifier: .gregorian).component(.weekday, from: date)
             let day = response.shift?.schedule?.day(for: weekday)
             // These are the existing server defaults, not a fallback for failed requests.
@@ -191,7 +207,7 @@ struct ApplyPermissionView: View {
             )
             shiftDateKey = dateKey
         } catch {
-            if Task.isCancelled { return }
+            if Task.isCancelled || !isCurrentForm { return }
             shiftError = HRApplicationSupport.submissionMessage(error)
         }
     }
@@ -274,8 +290,8 @@ struct ApplyPermissionView: View {
     }
 
     private func submit() {
-        guard !isSubmitting, submitEnabled else { return }
-        guard let token = authStore.currentSession?.token,
+        guard !isSubmitting, submitEnabled, isCurrentForm else { return }
+        guard let token = formToken,
               let selectedDate,
               let selectedFromTime,
               let selectedToTime
@@ -299,19 +315,23 @@ struct ApplyPermissionView: View {
         let date = HRApplicationSupport.apiDate(selectedDate)
         let fromTime = HRApplicationSupport.apiTime(selectedFromTime)
         let toTime = HRApplicationSupport.apiTime(selectedToTime)
+        let submitReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
             defer { isSubmitting = false }
             do {
+                guard isCurrentForm else { return }
                 _ = try await HRConvexAPIService.applyPermission(
                     token: token,
                     date: date,
                     fromTime: fromTime,
                     toTime: toTime,
-                    reason: reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                    reason: submitReason
                 )
+                guard isCurrentForm else { return }
                 onApplied?()
                 dismiss()
             } catch {
+                guard isCurrentForm else { return }
                 if error is CancellationError || (error as NSError).code == NSURLErrorCancelled { return }
                 // A timeout or a reasonless 5xx may still have saved the
                 // request: check the history before calling it a failure.
@@ -328,11 +348,13 @@ struct ApplyPermissionView: View {
 
     /// True when the server already holds this exact request (same date and times, still live).
     private func permissionWasSaved(token: String, date: String, fromTime: String, toTime: String) async -> Bool {
-        guard let list = try? await HRConvexAPIService.listPermissions(token: token, fromDate: date, toDate: date) else {
+        guard isCurrentForm, let actor = formStaffID,
+              let list = try? await HRConvexAPIService.listPermissions(token: token, staffId: actor, fromDate: date, toDate: date),
+              isCurrentForm else {
             return false
         }
         return list.contains {
-            $0.date == date && $0.fromTime == fromTime && $0.toTime == toTime &&
+            $0.staffId == actor && $0.date == date && $0.fromTime == fromTime && $0.toTime == toTime &&
                 !["rejected", "cancelled", "canceled"].contains(($0.status ?? "").lowercased())
         }
     }
@@ -387,7 +409,7 @@ private struct PermissionDatePickerSheet: View {
             DatePicker(
                 "Permission Date",
                 selection: $selection,
-                in: Calendar.current.startOfDay(for: Date())...,
+                in: HRApplicationDayRules.startOfToday()...,
                 displayedComponents: .date
             )
             .datePickerStyle(.graphical)

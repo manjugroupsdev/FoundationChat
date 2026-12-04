@@ -86,6 +86,12 @@ struct ApplyLeaveView: View {
     @State private var compOffCreditsFetched = false
     @State private var isLoadingCompOffCredits = false
     @State private var isSubmitting = false
+    @State private var formToken: String?
+    @State private var formStaffID: String?
+    private var isCurrentForm: Bool {
+        formToken != nil && formStaffID != nil && authStore.currentSession?.token == formToken &&
+            authStore.currentSession?.user._id == formStaffID
+    }
     @State private var errorMessage: String?
     @State private var showCategorySheet = false
     @State private var showCompOffCreditSheet = false
@@ -93,9 +99,14 @@ struct ApplyLeaveView: View {
     @State private var showSubmitConfirmation = false
     @FocusState private var isReasonFocused: Bool
 
+    var unpaidUnavailable = false
+    var balanceOwnerID: String? = nil
     var onApplied: (() -> Void)?
 
+    private var unpaidIsUnavailable: Bool { unpaidUnavailable && balanceOwnerID == formStaffID && formStaffID != nil }
+
     private var canSubmit: Bool {
+        if selectedLeaveCategory.backendCode == "unpaid" && unpaidIsUnavailable { return false }
         if selectedLeaveCategory.backendCode == "compensatory" {
             return selectedCompOffCredit != nil && fromDate != nil && !isSubmitting
         }
@@ -104,7 +115,7 @@ struct ApplyLeaveView: View {
     }
 
     private var selectedLeaveTypeLabel: String {
-        selectedLeaveCategory.label
+        selectedLeaveCategory.label + (selectedLeaveCategory.backendCode == "unpaid" && unpaidIsUnavailable ? " · Unavailable" : "")
     }
 
     private var durationLabel: String {
@@ -126,8 +137,7 @@ struct ApplyLeaveView: View {
 
     private var compOffCreditsCacheKey: String? {
         guard let user = authStore.currentSession?.user else { return nil }
-        let staff = user.staffId?.nonBlank ?? user._id
-        return "leaves.compoff.credits.\(staff)"
+        return "leaves.v2.compoff.credits.\(HRRequestAccess.cacheScope(actor: user._id, backend: AppConfig.baseURL))"
     }
 
     var body: some View {
@@ -218,6 +228,10 @@ struct ApplyLeaveView: View {
         .background(Color.appSurface)
         .appCompactSheetCTAContainer()
         .task {
+            if formToken == nil {
+                formToken = authStore.currentSession?.token
+                formStaffID = authStore.currentSession?.user._id
+            }
             await loadLeaveTypes()
             // MMS-290: know up front whether Comp Off has any credits, so the
             // category sheet can mark it "· Unavailable".
@@ -226,14 +240,16 @@ struct ApplyLeaveView: View {
         .onDisappear {
             dismissKeyboard()
         }
+        .onChange(of: authStore.currentSession?.token) { _, _ in dismiss() }
+        .onChange(of: authStore.currentSession?.user._id) { _, _ in dismiss() }
         .sheet(isPresented: $showCategorySheet) {
             LeaveCategorySheet(
                 leaveTypes: leaveTypes,
                 selectedType: selectedLeaveCategory,
-                unavailableCodes: HRApplyAvailability.compOffAvailable(
+                unavailableCodes: Set((unpaidIsUnavailable ? ["unpaid"] : []) + (HRApplyAvailability.compOffAvailable(
                     creditsFetched: compOffCreditsFetched,
                     creditCount: compOffCredits.count
-                ) ? [] : ["compensatory"],
+                ) ? [] : ["compensatory"])),
                 onClose: { showCategorySheet = false },
                 onSubmit: { category in
                     applySelectedCategory(category)
@@ -450,9 +466,13 @@ struct ApplyLeaveView: View {
     }
 
     private func submit() {
-        guard !isSubmitting else { return }
+        guard !isSubmitting, isCurrentForm else { return }
+        guard selectedLeaveCategory.backendCode != "unpaid" || !unpaidIsUnavailable else {
+            errorMessage = "Unpaid leave limit used up. Choose Comp Off if you have credits."
+            return
+        }
         dismissKeyboard()
-        guard let token = authStore.currentSession?.token else { return }
+        guard let token = formToken else { return }
         guard let fromDate, let toDate else { return }
         guard !HRApplicationSupport.isPastDay(min(fromDate, toDate)) else {
             errorMessage = HRApplicationSupport.leavePastDateMessage
@@ -469,6 +489,7 @@ struct ApplyLeaveView: View {
         Task {
             defer { isSubmitting = false }
             do {
+                guard isCurrentForm else { return }
                 if isCompOff {
                     guard let selectedCompOffCredit else { return }
                     _ = try await HRConvexAPIService.applyCompOff(
@@ -490,9 +511,11 @@ struct ApplyLeaveView: View {
                         halfDayType: isHalfDay ? selectedHalfDaySession.lowercased() : nil
                     )
                 }
+                guard isCurrentForm else { return }
                 onApplied?()
                 dismiss()
             } catch {
+                guard isCurrentForm else { return }
                 if error is CancellationError || (error as NSError).code == NSURLErrorCancelled {
                     return
                 }
@@ -548,11 +571,13 @@ struct ApplyLeaveView: View {
 
     @MainActor
     private func loadCompOffCreditsIfNeeded(openWhenLoaded: Bool = false) async {
+        guard isCurrentForm, !isLoadingCompOffCredits else { return }
         guard !compOffCreditsLoaded else {
             if openWhenLoaded, !compOffCredits.isEmpty { showCompOffCreditSheet = true }
             return
         }
-        guard let token = authStore.currentSession?.token else { return }
+        guard let token = formToken else { return }
+        let requestCacheKey = compOffCreditsCacheKey
         if let cacheKey = compOffCreditsCacheKey,
            let cached = LocalCache.get(cacheKey, as: [ConvexCompOffCredit].self) {
             compOffCredits = cached
@@ -560,12 +585,14 @@ struct ApplyLeaveView: View {
         isLoadingCompOffCredits = true
         defer {
             isLoadingCompOffCredits = false
-            compOffCreditsLoaded = true
         }
         do {
-            compOffCredits = try await HRConvexAPIService.getCompOffCredits(token: token)
+            let credits = try await HRConvexAPIService.getCompOffCredits(token: token)
+            guard isCurrentForm else { return }
+            compOffCredits = credits
+            compOffCreditsLoaded = true
             compOffCreditsFetched = true
-            if let cacheKey = compOffCreditsCacheKey {
+            if let cacheKey = requestCacheKey {
                 LocalCache.put(cacheKey, compOffCredits)
             }
             if openWhenLoaded, !compOffCredits.isEmpty {
@@ -574,6 +601,7 @@ struct ApplyLeaveView: View {
                 errorMessage = "No comp-off credits available"
             }
         } catch {
+            guard isCurrentForm else { return }
             if openWhenLoaded {
                 errorMessage = compOffCredits.isEmpty ? error.localizedDescription : nil
             }
@@ -860,7 +888,8 @@ private struct LeaveDurationSheet: View {
         self.onClose = onClose
         self.onSubmit = onSubmit
         let keptFrom = initialFromDate.flatMap { HRApplicationSupport.isPastDay($0) ? nil : $0 }
-        let baseDate = max(lockedMonthDate ?? keptFrom ?? Date(), Date())
+        let today = HRApplicationDayRules.startOfToday()
+        let baseDate = max(lockedMonthDate ?? keptFrom ?? today, today)
         _displayedMonth = State(initialValue: Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: baseDate)) ?? baseDate)
         _draftFromDate = State(initialValue: keptFrom)
         _draftToDate = State(initialValue: keptFrom == nil ? nil : initialToDate)
@@ -1025,7 +1054,8 @@ private struct LeaveDurationSheet: View {
 
     private var canShowPreviousMonth: Bool {
         let calendar = Calendar.current
-        let currentMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: Date())) ?? Date()
+        let today = HRApplicationDayRules.startOfToday()
+        let currentMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: today)) ?? today
         return displayedMonth > currentMonth
     }
 

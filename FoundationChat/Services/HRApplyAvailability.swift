@@ -41,6 +41,12 @@ enum HRApplyAvailability {
     }
 
     /// Compensatory Off can be picked only when at least one credit exists.
+    static func leaveEntry(loaded: Bool, unpaidLimit: Double?, unpaidRemaining: Double?,
+                           creditsFetched: Bool = false, creditCount: Int = 0) -> State {
+        let unpaid = leave(loaded: loaded, unpaidLimit: unpaidLimit, unpaidRemaining: unpaidRemaining)
+        return unpaid.available || compOffAvailable(creditsFetched: creditsFetched, creditCount: creditCount) ? availableState : unpaid
+    }
+
     static func compOffAvailable(creditsFetched: Bool, creditCount: Int) -> Bool {
         !creditsFetched || creditCount > 0
     }

@@ -47,6 +47,13 @@ struct ConvexAttendanceListView: View {
     @Environment(AuthStore.self) private var authStore
     @Environment(\.dismiss) private var dismiss
 
+    private func selectPunchLogs(_ record: ConvexAttendanceRecord, isMyAttendance: Bool) {
+        guard let session = authStore.currentSession else { return }
+        selectedRecord = AttendancePunchLogSelection(record: record,
+            viewer: AttendancePunchLogRead.Viewer(staffID: session.user._id,
+                token: session.token, backend: AppConfig.baseURL), isMyAttendance: isMyAttendance)
+    }
+
     @State private var records: [ConvexAttendanceRecord] = []
     @State private var teamRecords: [ConvexAttendanceRecord] = []
     @State private var approvalRecords: [ConvexAttendanceRecord] = []
@@ -68,7 +75,7 @@ struct ConvexAttendanceListView: View {
     @State private var approvalSubTab: AttendanceApprovalSubTab = .attendance
     @State private var showFilter = false
     @State private var searchText = ""
-    @State private var selectedRecord: ConvexAttendanceRecord?
+    @State private var selectedRecord: AttendancePunchLogSelection?
     @State private var approvalReviewRecord: ConvexAttendanceRecord?
     @State private var requestReviewRecord: ConvexAttendanceRecord?
     @State private var displayedMyAttendanceCacheKey: String?
@@ -303,8 +310,9 @@ struct ConvexAttendanceListView: View {
                 }
             )
         }
-        .sheet(item: $selectedRecord) { record in
-            PunchLogSheet(record: record)
+        .sheet(item: $selectedRecord) { selection in
+            PunchLogSheet(record: selection.record, viewer: selection.viewer, isMyAttendance: selection.isMyAttendance)
+                .id(selection.id)
                 .appLibraryNativeSheet([.medium, .large])
         }
         .sheet(item: $approvalReviewRecord) { record in
@@ -566,13 +574,13 @@ struct ConvexAttendanceListView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 Keyboard.dismiss() // MMS-288
-                                selectedRecord = record
+                                selectPunchLogs(record, isMyAttendance: true)
                             }
                         case .team, .all:
                             TeamAttendanceCard(record: record)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    selectedRecord = record
+                                    selectPunchLogs(record, isMyAttendance: false)
                                 }
                         case .approval:
                             if approvalSubTab == .request {

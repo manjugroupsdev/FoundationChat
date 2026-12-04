@@ -1,6 +1,14 @@
 import SwiftUI
 
 struct LeavesListView: View {
+    @State private var myPages = HRPagedFeed<ConvexLeave>(rowID: { $0._id })
+    @State private var reviewPages = HRPagedFeed<ConvexLeave>(rowID: { $0._id })
+    @State private var allPages = HRPagedFeed<ConvexLeave>(rowID: { $0._id })
+    @State private var actionOwner = HRRequestAccess.Owner()
+    @State private var activeActionReceipt: UUID?
+    @State private var loadedToken: String?
+    @State private var loadedViewer: String?
+    @State private var loadedPeriod: String?
     @Environment(AuthStore.self) private var authStore
     @State private var leaves: [ConvexLeave] = []
     @State private var pendingLeaves: [ConvexLeave] = []
@@ -29,7 +37,7 @@ struct LeavesListView: View {
     }()
 
     private var canManageTeamLeaves: Bool {
-        isReportingManager || authStore.hasPermission("leaves.approve")
+        isReportingManager || authStore.hasPermission("leaves.approve") || !pendingLeaves.isEmpty
     }
 
     private var canViewAllLeaves: Bool {
@@ -87,7 +95,7 @@ struct LeavesListView: View {
             HRApplyBottomButton(
                 title: "Apply Leave",
                 height: 52,
-                state: HRApplyAvailability.leave(
+                state: HRApplyAvailability.leaveEntry(
                     loaded: balance != nil,
                     unpaidLimit: balance?.unpaidLimit,
                     unpaidRemaining: balance?.unpaidRemaining
@@ -114,7 +122,9 @@ struct LeavesListView: View {
             }
         }
         .sheet(isPresented: $showApplySheet) {
-            ApplyLeaveView {
+            ApplyLeaveView(unpaidUnavailable: loadedToken == authStore.currentSession?.token && loadedViewer == authStore.currentSession?.user._id && loadedPeriod == HRApplicationDayRules.period().key &&
+                !HRApplyAvailability.leave(loaded: balance != nil, unpaidLimit: balance?.unpaidLimit, unpaidRemaining: balance?.unpaidRemaining).available,
+                balanceOwnerID: authStore.currentSession?.user._id) {
                 loadData(force: true)
             }
             .appLibraryNativeSheet([.height(620), .large])
@@ -157,7 +167,15 @@ struct LeavesListView: View {
             await resolveReportingScope()
             if canManageTeamLeaves != previouslyManaged { loadData() }
         }
-        .onDisappear { loadGeneration += 1; loadTask?.cancel(); loadTask = nil }
+        .onAppear { actionOwner.activate(actionViewer) }
+        .onDisappear {
+            actionOwner.retire()
+            rejectingLeave = nil; cancelingLeave = nil; rejectReason = ""
+            loadGeneration += 1; loadTask?.cancel(); loadTask = nil
+        }
+        .onChange(of: authStore.currentSession?.token) { _, _ in loadData(force: true) }
+        .onChange(of: authStore.currentSession?.user._id) { _, _ in loadData(force: true) }
+        .onChange(of: canViewAllLeaves) { _, _ in loadData(force: true) }
     }
 
     private var leaveHeader: some View {
@@ -374,9 +392,12 @@ struct LeavesListView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 44)
             } else {
-                VStack(spacing: 12) {
+                LazyVStack(spacing: 12) {
                     ForEach(filteredLeaves) { leave in
                         androidLeaveCard(leave, approvalMode: isApprovalScope)
+                            .onAppear {
+                                if leave._id == filteredLeaves.last?._id { Task { await loadNextLeavePage() } }
+                            }
                     }
                 }
             }
@@ -510,9 +531,10 @@ struct LeavesListView: View {
     }
 
     private var scopedLeaves: [ConvexLeave] {
+        guard loadedToken == authStore.currentSession?.token, loadedViewer == authStore.currentSession?.user._id else { return [] }
         switch activeScope {
         case .my:
-            return leaves
+            return leaves.filter { $0.staffId == authStore.currentSession?.user._id && $0.staffId != nil }
         case .team:
             return pendingLeaves
         case .all:
@@ -654,22 +676,7 @@ struct LeavesListView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
                 Spacer()
-                if !approvalMode && historyFilter == .approved {
-                    Button {
-                        cancelingLeave = leave
-                    } label: {
-                        Text("Cancel")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color(hex: 0xEF4444))
-                            .frame(width: 72, height: 34)
-                            .background(Color.adaptiveTint(0xFEF2F2), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(Color(hex: 0xFCA5A5), lineWidth: 1)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                } else if !approvalMode && historyFilter != .rejected {
+                if !approvalMode && activeScope == .my && canCancel(leave) {
                     Button {
                         cancelingLeave = leave
                     } label: {
@@ -738,7 +745,7 @@ struct LeavesListView: View {
                     .minimumScaleFactor(0.72)
             }
 
-            if approvalMode {
+            if approvalMode && canAct(leave) {
                 approvalActions(for: leave)
             }
         }
@@ -1018,10 +1025,8 @@ struct LeavesListView: View {
     }()
 
     private var leavesCacheKey: String {
-        let staff = authStore.currentSession?.user.staffId?.nonBlank
-            ?? authStore.currentSession?.user._id.nonBlank
-            ?? "anon"
-        return "leaves.my.\(staff).\(leaveFacetCacheKey)"
+        let owner = HRRequestAccess.cacheScope(actor: authStore.currentSession?.user._id, backend: AppConfig.baseURL)
+        return "leaves.v2.my.\(owner).\(HRApplicationDayRules.period().key).\(leaveFacetCacheKey)"
     }
 
     private var leaveFacetCacheKey: String {
@@ -1032,21 +1037,31 @@ struct LeavesListView: View {
     }
 
     private var teamLeavesCacheKey: String {
-        let staff = authStore.currentSession?.user.staffId?.nonBlank
-            ?? authStore.currentSession?.user._id.nonBlank
-            ?? "anon"
-        return "leaves.team.pending.\(staff).\(leaveFacetCacheKey)"
+        let owner = HRRequestAccess.cacheScope(actor: authStore.currentSession?.user._id, backend: AppConfig.baseURL)
+        return "leaves.v2.team.\(owner).\(leaveFacetCacheKey)"
     }
 
     private var allLeavesCacheKey: String {
-        let staff = authStore.currentSession?.user.staffId?.nonBlank
-            ?? authStore.currentSession?.user._id.nonBlank
-            ?? "anon"
-        return "leaves.all.pending.\(staff).\(leaveFacetCacheKey)"
+        let owner = HRRequestAccess.cacheScope(actor: authStore.currentSession?.user._id, backend: AppConfig.baseURL)
+        return "leaves.v2.all.\(owner).\(leaveFacetCacheKey)"
     }
 
     private func loadData(force: Bool = false) {
-        guard let token = authStore.currentSession?.token else { return }
+        actionOwner.update(actionViewer)
+        guard let token = authStore.currentSession?.token else {
+            loadGeneration += 1; loadTask?.cancel()
+            leaves = []; pendingLeaves = []; allLeaves = []; balance = nil
+            actionInFlightId = nil; activeActionReceipt = nil; rejectingLeave = nil; cancelingLeave = nil
+            return
+        }
+        if loadedToken != token || loadedViewer != authStore.currentSession?.user._id {
+            leaves = []; pendingLeaves = []; allLeaves = []; balance = nil
+            actionInFlightId = nil; activeActionReceipt = nil; rejectingLeave = nil; cancelingLeave = nil
+            loadedToken = token
+            loadedViewer = authStore.currentSession?.user._id
+        }
+        let period = HRApplicationDayRules.period()
+        if loadedPeriod != period.key { balance = nil; loadedPeriod = period.key }
         let key = "\(token)|\(leavesCacheKey)|\(canManageTeamLeaves)|\(canViewAllLeaves)"
         if !force && key == loadKey && loadTask != nil && isLoading { return }
         loadGeneration += 1
@@ -1066,12 +1081,13 @@ struct LeavesListView: View {
            let cached = LocalCache.get(teamLeavesCacheKey, as: [ConvexLeave].self) {
             pendingLeaves = cached
         }
-        if allLeaves.isEmpty,
+        if canViewAllLeaves && allLeaves.isEmpty,
            let cached = LocalCache.get(allLeavesCacheKey, as: [ConvexLeave].self) {
             allLeaves = cached
         }
+        if !canViewAllLeaves { allLeaves = [] }
 
-        let year = Calendar.current.component(.year, from: Date())
+        let year = period.year
         let fromDate = advancedFilter.fromDate.map { AppModuleFormatters.ymd.string(from: $0) }
         let toDate = (advancedFilter.toDate ?? advancedFilter.fromDate).map { AppModuleFormatters.ymd.string(from: $0) }
         let leaveType = advancedFilter.selected("leaveType").first
@@ -1082,14 +1098,14 @@ struct LeavesListView: View {
         let teamKey = teamLeavesCacheKey
         let allKey = allLeavesCacheKey
         let viewer = authStore.currentSession?.user._id
-        let loadTeam = canManageTeamLeaves
+        let loadTeam = true
         let loadAll = canViewAllLeaves
         isLoading = true
         teamLoading = loadTeam
         allLoading = loadAll
         errorMessage = nil
         loadTask = Task {
-            async let mine: Void = refreshMyLeaves(token: token, generation: generation, staffId: staffId,
+            async let mine: Void = refreshMyLeaves(token: token, generation: generation, staffId: viewer,
                 fromDate: fromDate, toDate: toDate, status: apiStatus, leaveType: leaveType, cacheKey: mineKey)
             async let totals: Void = refreshLeaveBalance(token: token, generation: generation, year: year, cacheKey: mineKey)
             async let team: Void = refreshLeaveApprovals(token: token, generation: generation, enabled: loadTeam,
@@ -1108,14 +1124,19 @@ struct LeavesListView: View {
     }
 
     private func isCurrentLoad(_ generation: Int, token: String) -> Bool {
-        !Task.isCancelled && generation == loadGeneration && authStore.currentSession?.token == token
+        !Task.isCancelled && generation == loadGeneration && authStore.currentSession?.token == token &&
+            loadedViewer == authStore.currentSession?.user._id
     }
 
     @MainActor private func refreshMyLeaves(token: String, generation: Int, staffId: String?, fromDate: String?, toDate: String?, status: String?, leaveType: String?, cacheKey: String) async {
         defer { if isCurrentLoad(generation, token: token) { isLoading = false } }
         do {
-            let rows = try await HRConvexAPIService.getMyLeaves(token: token, fromDate: fromDate, toDate: toDate,
-                status: status, leaveType: leaveType, staffId: staffId, pageSize: 100)
+            guard isCurrentLoad(generation, token: token) else { return }
+            myPages.configure { cursor in
+                try await HRConvexAPIService.getMyLeavesPage(token: token, fromDate: fromDate, toDate: toDate,
+                    status: status, leaveType: leaveType, cursor: cursor)
+            }
+            guard let rows = try await myPages.loadNext() else { return }
             guard isCurrentLoad(generation, token: token) else { return }
             leaves = rows
             LocalCache.put(cacheKey, LeavesCacheSnapshot(leaves: rows, balance: balance))
@@ -1125,79 +1146,159 @@ struct LeavesListView: View {
     }
 
     @MainActor private func refreshLeaveBalance(token: String, generation: Int, year: Int, cacheKey: String) async {
+        let requestPeriod = loadedPeriod
         guard let fresh = try? await HRConvexAPIService.getLeaveBalance(token: token, year: year),
-              isCurrentLoad(generation, token: token) else { return }
+              isCurrentLoad(generation, token: token), requestPeriod == HRApplicationDayRules.period().key else { return }
         balance = fresh
         LocalCache.put(cacheKey, LeavesCacheSnapshot(leaves: leaves, balance: fresh))
     }
 
     @MainActor private func refreshLeaveApprovals(token: String, generation: Int, enabled: Bool, all: Bool, viewer: String?, staffId: String?, fromDate: String?, toDate: String?, status: String?, leaveType: String?, cacheKey: String) async {
-        guard enabled else { return }
+        guard enabled, isCurrentLoad(generation, token: token) else { return }
         defer {
             if isCurrentLoad(generation, token: token) {
                 if all { allLoading = false } else { teamLoading = false }
             }
         }
-        guard let rows = try? await HRConvexAPIService.getPendingLeaveApprovals(token: token,
-            teamOnly: all ? false : true, scope: all ? nil : "direct", viewerStaffId: all ? nil : viewer,
-            fromDate: fromDate, toDate: toDate, status: status, leaveType: leaveType, staffId: staffId, pageSize: 100),
-              isCurrentLoad(generation, token: token) else { return }
-        if all { allLeaves = rows } else { pendingLeaves = rows }
-        LocalCache.put(cacheKey, rows)
+        let feed = all ? allPages : reviewPages
+        feed.configure { cursor in
+            try await HRConvexAPIService.getLeaveApprovalsPage(token: token, all: all, staffId: staffId,
+                fromDate: fromDate, toDate: toDate, status: status, leaveType: leaveType, cursor: cursor)
+        }
+        do {
+            guard let rows = try await feed.loadNext(), isCurrentLoad(generation, token: token) else { return }
+            if all { allLeaves = rows } else { pendingLeaves = rows }
+            LocalCache.put(cacheKey, rows)
+        } catch {
+            if isCurrentLoad(generation, token: token) { errorMessage = error.localizedDescription }
+        }
+    }
+
+    @MainActor private func loadNextLeavePage() async {
+        guard let token = authStore.currentSession?.token else { return }
+        let generation = loadGeneration
+        let scope = activeScope
+        if scope == .all && !canViewAllLeaves { return }
+        let feed = scope == .my ? myPages : (scope == .all ? allPages : reviewPages)
+        do {
+            guard let rows = try await feed.loadNext(), isCurrentLoad(generation, token: token) else { return }
+            switch scope {
+            case .my: leaves = rows
+            case .team: pendingLeaves = rows
+            case .all: allLeaves = rows
+            }
+        } catch {
+            if isCurrentLoad(generation, token: token) { errorMessage = error.localizedDescription }
+        }
     }
 
     @MainActor
     private func resolveReportingScope() async {
         guard let token = authStore.currentSession?.token else { return }
-        isReportingManager = (try? await HRConvexAPIService.hasReportingTeam(token: token)) ?? false
+        let hasTeam = (try? await HRConvexAPIService.hasReportingTeam(token: token)) ?? false
+        guard authStore.currentSession?.token == token else { return }
+        isReportingManager = hasTeam
+    }
+
+    private func canCancel(_ leave: ConvexLeave) -> Bool {
+        guard loadedToken == authStore.currentSession?.token, loadedViewer == authStore.currentSession?.user._id else { return false }
+        let today = HRApplicationSupport.apiDate(Date(), timeZone: TimeZone(identifier: "Asia/Kolkata")!)
+        return HRRequestAccess.canCancelLeave(leave.accessRow, actor: authStore.currentSession?.user._id, todayIST: today)
+    }
+
+    private func canAct(_ leave: ConvexLeave) -> Bool {
+        loadedToken == authStore.currentSession?.token && loadedViewer == authStore.currentSession?.user._id &&
+        HRRequestAccess.canAct(leave.accessRow, actor: authStore.currentSession?.user._id,
+            admin: authStore.isAdmin, kind: .leave, approveGrant: authStore.hasPermission("leaves.approve"))
+    }
+
+    private var actionViewer: HRRequestAccess.Viewer? {
+        HRRequestAccess.Viewer(actor: authStore.currentSession?.user._id,
+            token: authStore.currentSession?.token, backend: AppConfig.baseURL)
+    }
+
+    // Release only this operation's local guard, including after a view retires.
+    private func finishAction(_ receipt: UUID) {
+        guard activeActionReceipt == receipt else { return }
+        activeActionReceipt = nil
+        actionInFlightId = nil
+    }
+
+    private func operationIsCurrent(token: String) -> (() -> Bool)? {
+        guard token == authStore.currentSession?.token, let ticket = actionOwner.capture(),
+              actionOwner.isCurrent(ticket, viewer: actionViewer) else { return nil }
+        return { actionOwner.isCurrent(ticket, viewer: actionViewer) }
     }
 
     private func cancelLeave(_ leave: ConvexLeave) {
-        guard let token = authStore.currentSession?.token else { return }
+        guard actionInFlightId == nil, canCancel(leave), let token = authStore.currentSession?.token else { return }
+        guard let isCurrent = operationIsCurrent(token: token) else { return }
+        let actionReceipt = UUID()
+        activeActionReceipt = actionReceipt
         actionInFlightId = leave._id
         Task {
-            defer { actionInFlightId = nil }
+            defer { finishAction(actionReceipt) }
             do {
-                try await HRConvexAPIService.cancelLeave(token: token, id: leave._id)
+                guard isCurrent() else { return }
+                try await HRRequestAccess.perform(isCurrent: isCurrent) {
+                    try await HRConvexAPIService.cancelLeave(token: token, id: leave._id)
+                }
+                guard isCurrent() else { return }
                 cancelingLeave = nil
                 loadData(force: true)
             } catch {
                 if Self.isCancellation(error) { return }
-                errorMessage = error.localizedDescription
+                if isCurrent() { errorMessage = error.localizedDescription }
             }
         }
     }
 
     private func approveLeave(_ leave: ConvexLeave) {
-        guard let token = authStore.currentSession?.token else { return }
+        guard actionInFlightId == nil, canAct(leave), let token = authStore.currentSession?.token else { return }
+        guard let isCurrent = operationIsCurrent(token: token) else { return }
+        let actionReceipt = UUID()
+        activeActionReceipt = actionReceipt
         actionInFlightId = leave._id
         Task {
-            defer { actionInFlightId = nil }
+            defer { finishAction(actionReceipt) }
             do {
-                try await HRConvexAPIService.approveLeave(token: token, id: leave._id)
+                guard isCurrent() else { return }
+                try await HRRequestAccess.perform(isCurrent: isCurrent) {
+                    try await HRConvexAPIService.approveLeave(token: token, id: leave._id)
+                }
+                guard isCurrent() else { return }
                 loadData(force: true)
             } catch {
                 if Self.isCancellation(error) { return }
-                errorMessage = error.localizedDescription
+                if isCurrent() { errorMessage = error.localizedDescription }
             }
         }
     }
 
     private func rejectLeave(_ leave: ConvexLeave, reason: String) {
-        guard let token = authStore.currentSession?.token else { return }
+        guard actionInFlightId == nil, canAct(leave), let token = authStore.currentSession?.token else { return }
+        guard let isCurrent = operationIsCurrent(token: token) else { return }
+        let actionReceipt = UUID()
+        activeActionReceipt = actionReceipt
         actionInFlightId = leave._id
         Task {
             defer {
-                actionInFlightId = nil
-                rejectingLeave = nil
-                rejectReason = ""
+                finishAction(actionReceipt)
+                if isCurrent() {
+                    rejectingLeave = nil
+                    rejectReason = ""
+                }
             }
             do {
-                try await HRConvexAPIService.rejectLeave(token: token, id: leave._id, reason: reason)
+                guard isCurrent() else { return }
+                try await HRRequestAccess.perform(isCurrent: isCurrent) {
+                    try await HRConvexAPIService.rejectLeave(token: token, id: leave._id, reason: reason)
+                }
+                guard isCurrent() else { return }
                 loadData(force: true)
             } catch {
                 if Self.isCancellation(error) { return }
-                errorMessage = error.localizedDescription
+                if isCurrent() { errorMessage = error.localizedDescription }
             }
         }
     }

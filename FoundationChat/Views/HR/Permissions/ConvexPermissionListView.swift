@@ -1,6 +1,14 @@
 import SwiftUI
 
 struct ConvexPermissionListView: View {
+    @State private var myPages = HRPagedFeed<ConvexPermission>(rowID: { $0._id })
+    @State private var reviewPages = HRPagedFeed<ConvexPermission>(rowID: { $0._id })
+    @State private var allPages = HRPagedFeed<ConvexPermission>(rowID: { $0._id })
+    @State private var actionOwner = HRRequestAccess.Owner()
+    @State private var activeActionReceipt: UUID?
+    @State private var loadedToken: String?
+    @State private var loadedViewer: String?
+    @State private var loadedPeriod: String?
     @Environment(AuthStore.self) private var authStore
 
     @State private var permissions: [ConvexPermission] = []
@@ -30,7 +38,7 @@ struct ConvexPermissionListView: View {
     }()
 
     private var canManageTeamPermissions: Bool {
-        isReportingManager || authStore.hasPermission("permissions.approve")
+        isReportingManager || authStore.hasPermission("permissions.approve") || !pendingPermissions.isEmpty
     }
 
     private var canViewAllPermissions: Bool {
@@ -45,9 +53,10 @@ struct ConvexPermissionListView: View {
     }
 
     private var scopedPermissions: [ConvexPermission] {
+        guard loadedToken == authStore.currentSession?.token, loadedViewer == authStore.currentSession?.user._id else { return [] }
         switch activeScope {
         case .my:
-            return permissions
+            return permissions.filter { $0.staffId == authStore.currentSession?.user._id && $0.staffId != nil }
         case .team:
             return pendingPermissions
         case .all:
@@ -195,7 +204,15 @@ struct ConvexPermissionListView: View {
             await resolveReportingScope()
             if canManageTeamPermissions != previouslyManaged { loadData() }
         }
-        .onDisappear { loadGeneration += 1; loadTask?.cancel(); loadTask = nil }
+        .onAppear { actionOwner.activate(actionViewer) }
+        .onDisappear {
+            actionOwner.retire()
+            rejectingPermission = nil; cancelingPermission = nil; rejectReason = ""
+            loadGeneration += 1; loadTask?.cancel(); loadTask = nil
+        }
+        .onChange(of: authStore.currentSession?.token) { _, _ in loadData(force: true) }
+        .onChange(of: authStore.currentSession?.user._id) { _, _ in loadData(force: true) }
+        .onChange(of: canViewAllPermissions) { _, _ in loadData(force: true) }
     }
 
     private var permissionHeader: some View {
@@ -437,6 +454,9 @@ struct ConvexPermissionListView: View {
             } else {
                 ForEach(filteredPermissions) { permission in
                     permissionCard(permission, approvalMode: shouldShowApprovalActions)
+                        .onAppear {
+                            if permission._id == filteredPermissions.last?._id { Task { await loadNextPermissionPage() } }
+                        }
                 }
             }
         }
@@ -494,7 +514,7 @@ struct ConvexPermissionListView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 Spacer()
-                if !approvalMode && activeScope == .my && bucket == .review {
+                if !approvalMode && activeScope == .my && HRRequestAccess.canCancelPermission(permission.accessRow, actor: authStore.currentSession?.user._id) {
                     Button(role: .destructive) {
                         cancelingPermission = permission
                     } label: {
@@ -563,7 +583,7 @@ struct ConvexPermissionListView: View {
                     .minimumScaleFactor(0.72)
             }
 
-            if approvalMode && bucket == .review && permission.staffName?.nonBlank != nil {
+            if approvalMode && canAct(permission) {
                 permissionApprovalActions(for: permission)
             }
         }
@@ -654,10 +674,8 @@ struct ConvexPermissionListView: View {
     }
 
     private var permissionsCacheKey: String {
-        let staff = authStore.currentSession?.user.staffId?.nonBlank
-            ?? authStore.currentSession?.user._id.nonBlank
-            ?? "anon"
-        return "permissions.my.\(staff).\(permissionFacetCacheKey)"
+        let owner = HRRequestAccess.cacheScope(actor: authStore.currentSession?.user._id, backend: AppConfig.baseURL)
+        return "permissions.v2.my.\(owner).\(HRApplicationDayRules.period().key).\(permissionFacetCacheKey)"
     }
 
     private var permissionFacetCacheKey: String {
@@ -668,21 +686,31 @@ struct ConvexPermissionListView: View {
     }
 
     private var teamPermissionsCacheKey: String {
-        let staff = authStore.currentSession?.user.staffId?.nonBlank
-            ?? authStore.currentSession?.user._id.nonBlank
-            ?? "anon"
-        return "permissions.team.pending.\(staff).\(permissionFacetCacheKey)"
+        let owner = HRRequestAccess.cacheScope(actor: authStore.currentSession?.user._id, backend: AppConfig.baseURL)
+        return "permissions.v2.team.\(owner).\(permissionFacetCacheKey)"
     }
 
     private var allPermissionsCacheKey: String {
-        let staff = authStore.currentSession?.user.staffId?.nonBlank
-            ?? authStore.currentSession?.user._id.nonBlank
-            ?? "anon"
-        return "permissions.all.pending.\(staff).\(permissionFacetCacheKey)"
+        let owner = HRRequestAccess.cacheScope(actor: authStore.currentSession?.user._id, backend: AppConfig.baseURL)
+        return "permissions.v2.all.\(owner).\(permissionFacetCacheKey)"
     }
 
     private func loadData(force: Bool = false) {
-        guard let token = authStore.currentSession?.token else { return }
+        actionOwner.update(actionViewer)
+        guard let token = authStore.currentSession?.token else {
+            loadGeneration += 1; loadTask?.cancel()
+            permissions = []; pendingPermissions = []; allPermissions = []; usage = nil
+            actionInFlightId = nil; activeActionReceipt = nil; rejectingPermission = nil; cancelingPermission = nil
+            return
+        }
+        if loadedToken != token || loadedViewer != authStore.currentSession?.user._id {
+            permissions = []; pendingPermissions = []; allPermissions = []; usage = nil
+            actionInFlightId = nil; activeActionReceipt = nil; rejectingPermission = nil; cancelingPermission = nil
+            loadedToken = token
+            loadedViewer = authStore.currentSession?.user._id
+        }
+        let period = HRApplicationDayRules.period()
+        if loadedPeriod != period.key { usage = nil; loadedPeriod = period.key }
         let key = "\(token)|\(permissionsCacheKey)|\(canManageTeamPermissions)|\(canViewAllPermissions)"
         if !force && key == loadKey && loadTask != nil && isLoading { return }
         loadGeneration += 1
@@ -702,14 +730,14 @@ struct ConvexPermissionListView: View {
            let cached = LocalCache.get(teamPermissionsCacheKey, as: [ConvexPermission].self) {
             pendingPermissions = cached
         }
-        if allPermissions.isEmpty,
+        if canViewAllPermissions && allPermissions.isEmpty,
            let cached = LocalCache.get(allPermissionsCacheKey, as: [ConvexPermission].self) {
             allPermissions = cached
         }
+        if !canViewAllPermissions { allPermissions = [] }
 
-        let now = Date()
-        let year = Calendar.current.component(.year, from: now)
-        let month = Calendar.current.component(.month, from: now)
+        let year = period.year
+        let month = period.month
         let fromDate = advancedFilter.fromDate.map { AppModuleFormatters.ymd.string(from: $0) }
         let toDate = (advancedFilter.toDate ?? advancedFilter.fromDate).map { AppModuleFormatters.ymd.string(from: $0) }
         let staffId = advancedFilter.selected("staff").first
@@ -719,7 +747,7 @@ struct ConvexPermissionListView: View {
         let teamKey = teamPermissionsCacheKey
         let allKey = allPermissionsCacheKey
         let viewer = authStore.currentSession?.user._id
-        let loadTeam = canManageTeamPermissions
+        let loadTeam = true // Assigned Review is valid without a generic approve grant.
         let loadAll = canViewAllPermissions
         isLoading = true
         teamLoading = loadTeam
@@ -727,7 +755,7 @@ struct ConvexPermissionListView: View {
         errorMessage = nil
         loadTask = Task {
             async let mine: Void = refreshMyPermissions(token: token, generation: generation,
-                staffId: staffId, fromDate: fromDate, toDate: toDate, status: apiStatus, cacheKey: mineKey)
+                staffId: viewer, fromDate: fromDate, toDate: toDate, status: apiStatus, cacheKey: mineKey)
             async let totals: Void = refreshPermissionUsage(token: token, generation: generation, year: year, month: month, cacheKey: mineKey)
             async let team: Void = refreshPermissionApprovals(token: token, generation: generation, enabled: loadTeam,
                 all: false, viewer: viewer, staffId: staffId, fromDate: fromDate, toDate: toDate, status: apiStatus, cacheKey: teamKey)
@@ -743,14 +771,19 @@ struct ConvexPermissionListView: View {
     }
 
     private func isCurrentLoad(_ generation: Int, token: String) -> Bool {
-        !Task.isCancelled && generation == loadGeneration && authStore.currentSession?.token == token
+        !Task.isCancelled && generation == loadGeneration && authStore.currentSession?.token == token &&
+            loadedViewer == authStore.currentSession?.user._id
     }
 
     @MainActor private func refreshMyPermissions(token: String, generation: Int, staffId: String?, fromDate: String?, toDate: String?, status: String?, cacheKey: String) async {
         defer { if isCurrentLoad(generation, token: token) { isLoading = false } }
         do {
-            let rows = try await HRConvexAPIService.listPermissions(token: token, staffId: staffId,
-                status: status, fromDate: fromDate, toDate: toDate, pageSize: 100)
+            guard isCurrentLoad(generation, token: token), let staffId, !staffId.isEmpty else { return }
+            myPages.configure { cursor in
+                try await HRConvexAPIService.getPermissionsPage(token: token, staffId: staffId,
+                    fromDate: fromDate, toDate: toDate, status: status, cursor: cursor)
+            }
+            guard let rows = try await myPages.loadNext() else { return }
             guard isCurrentLoad(generation, token: token) else { return }
             permissions = rows
             LocalCache.put(cacheKey, PermissionsCacheSnapshot(permissions: rows, usage: usage))
@@ -761,81 +794,159 @@ struct ConvexPermissionListView: View {
 
     @MainActor private func refreshPermissionUsage(token: String, generation: Int, year: Int, month: Int, cacheKey: String) async {
         guard let fresh = try? await HRConvexAPIService.getMonthlyPermissionUsage(token: token, year: year, month: month),
-              isCurrentLoad(generation, token: token) else { return }
+              isCurrentLoad(generation, token: token), year == HRApplicationDayRules.period().year,
+              month == HRApplicationDayRules.period().month else { return }
         usage = fresh
         LocalCache.put(cacheKey, PermissionsCacheSnapshot(permissions: permissions, usage: fresh))
     }
 
     @MainActor private func refreshPermissionApprovals(token: String, generation: Int, enabled: Bool, all: Bool, viewer: String?, staffId: String?, fromDate: String?, toDate: String?, status: String?, cacheKey: String) async {
-        guard enabled else { return }
+        guard enabled, isCurrentLoad(generation, token: token) else { return }
         defer {
             if isCurrentLoad(generation, token: token) {
                 if all { allLoading = false } else { teamLoading = false }
             }
         }
-        guard let rows = try? await HRConvexAPIService.getPendingPermissionApprovals(token: token,
-            all: all, scope: all ? nil : "direct", viewerStaffId: all ? nil : viewer,
-            fromDate: fromDate, toDate: toDate, status: status, staffId: staffId, pageSize: 100),
-              isCurrentLoad(generation, token: token) else { return }
-        if all { allPermissions = rows } else { pendingPermissions = rows }
-        LocalCache.put(cacheKey, rows)
+        let feed = all ? allPages : reviewPages
+        feed.configure { cursor in
+            try await HRConvexAPIService.getPermissionApprovalsPage(token: token, all: all, staffId: staffId,
+                fromDate: fromDate, toDate: toDate, status: status, cursor: cursor)
+        }
+        do {
+            guard let rows = try await feed.loadNext(), isCurrentLoad(generation, token: token) else { return }
+            if all { allPermissions = rows } else { pendingPermissions = rows }
+            LocalCache.put(cacheKey, rows)
+        } catch {
+            if isCurrentLoad(generation, token: token) { errorMessage = error.localizedDescription }
+        }
+    }
+
+    @MainActor private func loadNextPermissionPage() async {
+        guard let token = authStore.currentSession?.token else { return }
+        let generation = loadGeneration
+        let scope = activeScope
+        if scope == .all && !canViewAllPermissions { return }
+        let feed = scope == .my ? myPages : (scope == .all ? allPages : reviewPages)
+        do {
+            guard let rows = try await feed.loadNext(), isCurrentLoad(generation, token: token) else { return }
+            switch scope {
+            case .my: permissions = rows
+            case .team: pendingPermissions = rows
+            case .all: allPermissions = rows
+            }
+        } catch {
+            if isCurrentLoad(generation, token: token) { errorMessage = error.localizedDescription }
+        }
     }
 
     @MainActor
     private func resolveReportingScope() async {
         guard let token = authStore.currentSession?.token else { return }
-        isReportingManager = (try? await HRConvexAPIService.hasReportingTeam(token: token)) ?? false
+        let hasTeam = (try? await HRConvexAPIService.hasReportingTeam(token: token)) ?? false
+        guard authStore.currentSession?.token == token else { return }
+        isReportingManager = hasTeam
+    }
+
+    private func canAct(_ permission: ConvexPermission) -> Bool {
+        loadedToken == authStore.currentSession?.token && loadedViewer == authStore.currentSession?.user._id &&
+        HRRequestAccess.canAct(permission.accessRow, actor: authStore.currentSession?.user._id,
+            admin: authStore.isAdmin, kind: .permission)
+    }
+
+    private var actionViewer: HRRequestAccess.Viewer? {
+        HRRequestAccess.Viewer(actor: authStore.currentSession?.user._id,
+            token: authStore.currentSession?.token, backend: AppConfig.baseURL)
+    }
+
+    // Release only this operation's local guard, including after a view retires.
+    private func finishAction(_ receipt: UUID) {
+        guard activeActionReceipt == receipt else { return }
+        activeActionReceipt = nil
+        actionInFlightId = nil
+    }
+
+    private func operationIsCurrent(token: String) -> (() -> Bool)? {
+        guard token == authStore.currentSession?.token, let ticket = actionOwner.capture(),
+              actionOwner.isCurrent(ticket, viewer: actionViewer) else { return nil }
+        return { actionOwner.isCurrent(ticket, viewer: actionViewer) }
     }
 
     private func approvePermission(_ permission: ConvexPermission) {
-        guard let token = authStore.currentSession?.token else { return }
+        guard actionInFlightId == nil, canAct(permission), let token = authStore.currentSession?.token else { return }
+        guard let isCurrent = operationIsCurrent(token: token) else { return }
+        let actionReceipt = UUID()
+        activeActionReceipt = actionReceipt
         actionInFlightId = permission._id
         Task {
-            defer { actionInFlightId = nil }
+            defer { finishAction(actionReceipt) }
             do {
-                try await HRConvexAPIService.approvePermission(token: token, id: permission._id)
+                guard isCurrent() else { return }
+                try await HRRequestAccess.perform(isCurrent: isCurrent) {
+                    try await HRConvexAPIService.approvePermission(token: token, id: permission._id)
+                }
+                guard isCurrent() else { return }
                 loadData(force: true)
             } catch {
-                errorMessage = error.localizedDescription
+                if error is CancellationError { return }
+                if isCurrent() { errorMessage = error.localizedDescription }
             }
         }
     }
 
     private func rejectPermission(_ permission: ConvexPermission) {
-        guard let token = authStore.currentSession?.token else { return }
+        guard actionInFlightId == nil, canAct(permission), let token = authStore.currentSession?.token else { return }
         let trimmedReason = rejectReason.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedReason.isEmpty else {
             errorMessage = "Please enter a rejection reason."
             return
         }
 
+        guard let isCurrent = operationIsCurrent(token: token) else { return }
+        let actionReceipt = UUID()
+        activeActionReceipt = actionReceipt
         actionInFlightId = permission._id
         Task {
             defer {
-                actionInFlightId = nil
-                rejectingPermission = nil
-                rejectReason = ""
+                finishAction(actionReceipt)
+                if isCurrent() {
+                    rejectingPermission = nil
+                    rejectReason = ""
+                }
             }
             do {
-                try await HRConvexAPIService.rejectPermission(token: token, id: permission._id, reason: trimmedReason)
+                guard isCurrent() else { return }
+                try await HRRequestAccess.perform(isCurrent: isCurrent) {
+                    try await HRConvexAPIService.rejectPermission(token: token, id: permission._id, reason: trimmedReason)
+                }
+                guard isCurrent() else { return }
                 loadData(force: true)
             } catch {
-                errorMessage = error.localizedDescription
+                if error is CancellationError { return }
+                if isCurrent() { errorMessage = error.localizedDescription }
             }
         }
     }
 
     private func cancelPermission(_ permission: ConvexPermission) {
-        guard let token = authStore.currentSession?.token else { return }
+        guard actionInFlightId == nil, HRRequestAccess.canCancelPermission(permission.accessRow, actor: authStore.currentSession?.user._id),
+              let token = authStore.currentSession?.token else { return }
+        guard let isCurrent = operationIsCurrent(token: token) else { return }
+        let actionReceipt = UUID()
+        activeActionReceipt = actionReceipt
         actionInFlightId = permission._id
         Task {
-            defer { actionInFlightId = nil }
+            defer { finishAction(actionReceipt) }
             do {
-                try await HRConvexAPIService.cancelPermission(token: token, id: permission._id)
+                guard isCurrent() else { return }
+                try await HRRequestAccess.perform(isCurrent: isCurrent) {
+                    try await HRConvexAPIService.cancelPermission(token: token, id: permission._id)
+                }
+                guard isCurrent() else { return }
                 cancelingPermission = nil
                 loadData(force: true)
             } catch {
-                errorMessage = error.localizedDescription
+                if error is CancellationError { return }
+                if isCurrent() { errorMessage = error.localizedDescription }
             }
         }
     }
