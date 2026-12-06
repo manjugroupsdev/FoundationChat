@@ -48,7 +48,17 @@ final class AuthStore {
   }
 
   private(set) var status: Status = .loading
-  private(set) var currentSession: OtpSession?
+  private var readAdmission = SessionReadAdmission()
+  private(set) var currentSession: OtpSession? {
+    didSet {
+      readAdmission.observe(token: currentSession?.token,
+        subject: currentSession?.user.staffId ?? currentSession?.user._id,
+        principal: currentSession?.user._id)
+    }
+  }
+
+  func captureReadOwner() -> SessionReadAdmission.Ticket { readAdmission.capture() }
+  func readOwnerIsCurrent(_ ticket: SessionReadAdmission.Ticket) -> Bool { readAdmission.isCurrent(ticket) }
   private(set) var viewer: ConvexViewerIdentity?
   private(set) var errorMessage: String?
   private(set) var isAuthenticating = false
@@ -467,11 +477,13 @@ final class AuthStore {
   func refreshIAMPermissions() async {
     guard let t = token, currentSession?.token != "FCQA_STUB_TOKEN" else { return }
     guard !isRefreshingIAMPermissions else { return }
+    let owner = captureReadOwner()
     isRefreshingIAMPermissions = true
     defer { isRefreshingIAMPermissions = false }
     do {
       let iam = try await AuthAPIService.getMyIAMPermissions(token: t)
-      guard let existing = currentSession?.user else { return }
+      guard !Task.isCancelled, readOwnerIsCurrent(owner), currentSession?.token == t,
+            let existing = currentSession?.user else { return }
       let refreshedRole = iam.role?.trimmingCharacters(in: .whitespacesAndNewlines)
       let updated = AuthUser(
         _id: existing._id,

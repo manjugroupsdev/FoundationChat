@@ -1951,18 +1951,26 @@ struct HomeView: View {
             hasOpenSessionNow = false
             return
         }
-        // Lenient day-gate (source-agnostic; drives status + ticker).
-        hasOpenSession = await AttendanceTrackingGate.hasOpenSessionForToday(token: token)
-        // Strict open-session-now gate (gates starting a new trip). nil = couldn't
-        // determine (both endpoints errored) — keep the last known value so a
-        // transient outage never spuriously forces "Clock in first".
-        if let openNow = await AttendanceTrackingGate.hasOpenSessionNow(token: token) {
-            hasOpenSessionNow = openNow
-            if openNow {
-                mobileClockOutAt = nil
-            } else {
-                mobileClockOutAt = await AttendanceTrackingGate.mobileClockOutToday(token: token)
-            }
+        let owner = authStore.captureReadOwner()
+        let day = todayDateKey
+        guard let snapshot = try? await AttendanceTrackingGate.homeClockSnapshot(token: token),
+              !Task.isCancelled, authStore.readOwnerIsCurrent(owner), day == todayDateKey,
+              authStore.currentSession?.token == token else { return }
+        // This is the publication boundary, with no await before the writes.
+        // A punch can land after the batch selected its receipt but before
+        // this MainActor continuation is scheduled.
+        if let accepted = LocalPunchState.freshPunch(token: token) {
+            hasOpenSession = accepted.isPunchIn
+            hasOpenSessionNow = accepted.isPunchIn
+            mobileClockOutAt = accepted.isPunchIn ? nil : accepted.at
+            return
+        }
+        // Unknown is not clocked-out. Existing biometric/mobile and local-punch
+        // rules are derived together from ONE captured pair of fresh reads.
+        if let active = snapshot.isActive {
+            hasOpenSession = active
+            hasOpenSessionNow = active
+            mobileClockOutAt = snapshot.mobileClockOutAt
         }
     }
 

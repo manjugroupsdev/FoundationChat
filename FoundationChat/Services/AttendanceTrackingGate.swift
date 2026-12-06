@@ -11,7 +11,7 @@ import Foundation
 /// screens follow the shared attendance state, which flips the moment the punch
 /// succeeds (or is queued offline). This is the iOS equivalent.
 enum LocalPunchState {
-    struct Punch: Codable, Equatable {
+    struct Punch: Codable, Equatable, Sendable {
         let isPunchIn: Bool
         let at: Date
         /// India calendar day ("yyyy-MM-dd") the punch belongs to.
@@ -76,6 +76,57 @@ enum LocalPunchState {
 }
 
 enum AttendanceTrackingGate {
+    struct HomeClockSnapshot {
+        let isActive: Bool?
+        let mobileClockOutAt: Date?
+    }
+
+    /// Home needs these labels together. Fetch each endpoint once rather than
+    /// separately invoking three gate APIs with the same two HTTP reads.
+    static func homeClockSnapshot(token: String, date: Date = Date()) async throws -> HomeClockSnapshot {
+        let day = LocalPunchState.indiaDay(date)
+        let snapshot = try await AttendanceReadBatch.snapshot(
+            receipt: { await MainActor.run { LocalPunchState.freshPunch(token: token) } },
+            today: { try await HRConvexAPIService.getTodayAttendance(token: token) },
+            sessions: { try await HRConvexAPIService.getDaySessions(token: token, date: day) }
+        )
+        let todayResult: Result<ConvexTodayAttendance?, Error>
+        let sessionsResult: Result<ConvexDaySessionsResponse, Error>
+        switch snapshot {
+        case .receipt(let fresh):
+            return HomeClockSnapshot(isActive: fresh.isPunchIn, mobileClockOutAt: fresh.isPunchIn ? nil : fresh.at)
+        case .remote(let today, let sessions):
+            todayResult = today
+            sessionsResult = sessions
+        }
+        let attendance = try? todayResult.get()
+        let sessions = try? sessionsResult.get()
+        let answered: Bool
+        switch (todayResult, sessionsResult) {
+        case (.failure, .failure): answered = false
+        default: answered = true
+        }
+        guard answered else { return HomeClockSnapshot(isActive: nil, mobileClockOutAt: nil) }
+        let open = attendance?.hasOpenSession == true || attendance?.isOpen == true
+            || sessions?.hasOpenSession == true
+            || hasOpenPunch(daySessions: sessions?.sessions, attendanceSessions: attendance?.sessions)
+        let mobileOut = isClockedOutOnMobile(daySessions: sessions?.sessions, attendanceSessions: attendance?.sessions)
+        let first = sessions?.firstPunchIn.nilIfBlank ?? attendance?.firstPunchIn.nilIfBlank
+            ?? attendance?.punchInTime.nilIfBlank
+            ?? sessions?.sessions?.compactMap { $0.punchInTime.nilIfBlank }.first
+        let active = isMobileWorkSessionActive(firstPunchIn: first, hasOpenSession: open, clockedOutOnMobile: mobileOut)
+        let outs: [String?]
+        if let rows = sessions?.sessions, !rows.isEmpty {
+            outs = rows.filter { $0.punchOutSource?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == "mobile" }.map(\.punchOutTime)
+        } else {
+            outs = (attendance?.sessions ?? []).filter {
+                $0.punchOutSource?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == "mobile"
+            }.map(\.punchOutTime)
+        }
+        return HomeClockSnapshot(isActive: active,
+            mobileClockOutAt: !open && mobileOut ? outs.compactMap { attendanceTimestamp($0) }.max() : nil)
+    }
+
     /// The day was started at the biometric gate (or by HR), not in the app:
     /// punches exist today, none of them is a mobile punch-in, and the day was
     /// not ended by a Clock Out in the app. A gate punch-in counts as clocked

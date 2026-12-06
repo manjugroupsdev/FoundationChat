@@ -8,7 +8,14 @@ struct PunchFlowView: View {
     @Environment(\.dismiss) private var dismiss
 
     let mode: PunchMode
+    let initialLocation: CLLocation?
     var onComplete: (() -> Void)?
+
+    init(mode: PunchMode, initialLocation: CLLocation? = nil, onComplete: (() -> Void)? = nil) {
+        self.mode = mode
+        self.initialLocation = initialLocation
+        self.onComplete = onComplete
+    }
 
     enum PunchMode {
         case punchIn
@@ -32,6 +39,9 @@ struct PunchFlowView: View {
     @State private var currentAttendance: ConvexTodayAttendance?
     @State private var locationManager = PunchLocationManager()
     @State private var geocodedLocation: CLLocation?
+    @State private var geocodeTask: Task<Void, Never>?
+    @State private var geocodeGeneration = UUID()
+    @State private var isResolvingAddress = false
     @State private var showSuccessSheet = false
     @State private var completedAt: Date?
     @State private var didQueueOffline = false
@@ -128,24 +138,58 @@ struct PunchFlowView: View {
                 // Location first and in parallel: it used to start only after
                 // the attendance status call returned, so the map and the
                 // Confirm step waited on two round trips back to back.
-                locationManager.requestLocation()
+                locationManager.requestLocation(seed: initialLocation)
                 await loadCurrentAttendanceStatus()
             }
-            .onDisappear { locationManager.stop() }
+            .onDisappear {
+                locationManager.stop()
+                geocodeGeneration = UUID()
+                geocodeTask?.cancel()
+                geocodeTask = nil
+                isResolvingAddress = false
+                if address == nil { geocodedLocation = nil }
+            }
             .onChange(of: locationManager.currentLocation) { _, newLoc in
-                guard let newLoc else { return }
+                guard let newLoc else {
+                    geocodeGeneration = UUID()
+                    geocodeTask?.cancel()
+                    geocodeTask = nil
+                    geocodedLocation = nil
+                    isResolvingAddress = false
+                    location = nil
+                    address = nil
+                    placeName = nil
+                    return
+                }
                 location = newLoc
                 mapPosition = .camera(MapCamera(
                     centerCoordinate: newLoc.coordinate,
                     distance: 500
                 ))
                 // One address lookup per place, not one per refined fix.
-                if let geocoded = geocodedLocation, address != nil,
+                if let geocoded = geocodedLocation,
                    newLoc.distance(from: geocoded) < 75 { return }
                 geocodedLocation = newLoc
-                Task {
+                geocodeTask?.cancel()
+                address = nil
+                placeName = nil
+                let generation = UUID()
+                geocodeGeneration = generation
+                let token = authStore.currentSession?.token
+                let owner = authStore.captureReadOwner()
+                isResolvingAddress = true
+                geocodeTask = Task {
                     let geocoder = CLGeocoder()
-                    if let placemarks = try? await geocoder.reverseGeocodeLocation(newLoc),
+                    let placemarks = try? await withTaskCancellationHandler {
+                        try await geocoder.reverseGeocodeLocation(newLoc)
+                    } onCancel: {
+                        geocoder.cancelGeocode()
+                    }
+                    guard !Task.isCancelled, generation == geocodeGeneration, authStore.readOwnerIsCurrent(owner),
+                          authStore.currentSession?.token == token else { return }
+                    isResolvingAddress = false
+                    geocodeTask = nil
+                    if let placemarks,
                        let place = placemarks.first {
                         let parts = [place.name, place.locality, place.administrativeArea].compactMap { $0 }
                         address = parts.joined(separator: ", ")
@@ -251,7 +295,12 @@ struct PunchFlowView: View {
                     .fill(.ultraThinMaterial)
                     .overlay {
                         VStack(spacing: 8) {
-                            ProgressView()
+                            if locationManager.errorMessage == nil {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "location.slash")
+                                    .foregroundStyle(.secondary)
+                            }
                             Text(locationPlaceholderText)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
@@ -270,7 +319,7 @@ struct PunchFlowView: View {
                     Text(address)
                         .font(.subheadline)
                 } else if location != nil {
-                    Text("Resolving address...")
+                    Text(isResolvingAddress ? "Resolving address..." : "Location ready")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
@@ -291,6 +340,9 @@ struct PunchFlowView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            } else if locationManager.errorMessage != nil {
+                Button("Try Again") { locationManager.requestLocation() }
+                    .buttonStyle(.mconnect(.secondary, size: .compact))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -607,6 +659,7 @@ struct PunchFlowView: View {
     }
 
     private var locationPlaceholderText: String {
+        if let message = locationManager.errorMessage { return message }
         switch locationManager.authorizationStatus {
         case .denied, .restricted:
             return "Location permission required"
@@ -749,9 +802,12 @@ private extension UIImage {
 final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
     var currentLocation: CLLocation?
     var authorizationStatus: CLAuthorizationStatus = .notDetermined
+    var errorMessage: String?
 
     private let manager = CLLocationManager()
     private var stopTask: Task<Void, Never>?
+    private var isRequesting = false
+    private var isStreaming = false
 
     override init() {
         super.init()
@@ -760,42 +816,77 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     /// Shows the phone's recent fix at once, then streams better ones and
-    /// stops when one is good (or after 20 s). `requestLocation()` at "best"
+    /// stops when one is good (or after 8 s, with an explicit retry). `requestLocation()` at "best"
     /// accuracy waited for a single top-quality fix, often 10 s or more.
-    func requestLocation() {
+    func requestLocation(seed: CLLocation? = nil) {
+        errorMessage = nil
+        isRequesting = true
+        if let current = currentLocation,
+           !PunchLocationFix.isUsable(latitude: current.coordinate.latitude,
+               longitude: current.coordinate.longitude, accuracy: current.horizontalAccuracy,
+               timestamp: current.timestamp) {
+            currentLocation = nil
+        }
         let status = manager.authorizationStatus
         authorizationStatus = status
         if status == .notDetermined {
             manager.requestWhenInUseAuthorization()
         } else if status == .authorizedWhenInUse || status == .authorizedAlways {
+            // The HR home-fence check may already have obtained this exact
+            // foreground fix. Reuse it rather than gating the camera twice.
+            if currentLocation == nil, let seed,
+               PunchLocationFix.isUsable(latitude: seed.coordinate.latitude,
+                   longitude: seed.coordinate.longitude, accuracy: seed.horizontalAccuracy,
+                   timestamp: seed.timestamp) {
+                currentLocation = seed
+            }
             if currentLocation == nil, let recent = manager.location,
-               recent.timestamp.timeIntervalSinceNow > -120, recent.horizontalAccuracy >= 0,
+               PunchLocationFix.isUsable(latitude: recent.coordinate.latitude,
+                   longitude: recent.coordinate.longitude, accuracy: recent.horizontalAccuracy,
+                   timestamp: recent.timestamp),
                recent.horizontalAccuracy <= 100 {
                 currentLocation = recent
             }
+            if let current = currentLocation, current.horizontalAccuracy <= 25 {
+                stop()
+                return
+            }
             startStreaming()
+        } else {
+            errorMessage = "Location permission required"
+            stop()
         }
     }
 
     func stop() {
+        isRequesting = false
+        isStreaming = false
         stopTask?.cancel()
         stopTask = nil
         manager.stopUpdatingLocation()
     }
 
     private func startStreaming() {
+        guard isRequesting, !isStreaming else { return }
+        isStreaming = true
         manager.startUpdatingLocation()
         stopTask?.cancel()
         stopTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled else { return }
-            self?.manager.stopUpdatingLocation()
+            guard let self else { return }
+            if currentLocation == nil { errorMessage = "Couldn't get your location. Tap Try Again." }
+            stop()
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
         Task { @MainActor in
+            guard isRequesting,
+                  PunchLocationFix.isUsable(latitude: loc.coordinate.latitude,
+                      longitude: loc.coordinate.longitude, accuracy: loc.horizontalAccuracy,
+                      timestamp: loc.timestamp) else { return }
             // Keep the better fix; a worse later one must not replace it.
             if let current = currentLocation, current.horizontalAccuracy >= 0,
                loc.horizontalAccuracy > current.horizontalAccuracy,
@@ -808,7 +899,13 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        print("[punch-location] error: \(error.localizedDescription)")
+        Task { @MainActor in
+            guard isRequesting else { return }
+            // Temporary locationUnknown can still recover within this attempt.
+            guard (error as? CLError)?.code != .locationUnknown else { return }
+            if currentLocation == nil { errorMessage = "Location unavailable. Check location access and try again." }
+            stop()
+        }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -817,6 +914,9 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
             authorizationStatus = status
             if status == .authorizedWhenInUse || status == .authorizedAlways {
                 startStreaming()
+            } else if status == .denied || status == .restricted {
+                errorMessage = "Location permission required"
+                stop()
             }
         }
     }

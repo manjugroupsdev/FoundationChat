@@ -17,7 +17,8 @@ actor HRAttendanceReadSharing {
         guard request.httpMethod == nil || request.httpMethod == "GET",
               let url = request.url,
               ["/api/hr/attendance/today", "/api/hr/attendance/day-sessions",
-               "/api/hr/attendance/my"].contains(url.path),
+               "/api/hr/attendance/my", "/api/hr/attendance/home-fence",
+               "/api/hr/shifts/today"].contains(url.path),
               let authorization = request.value(forHTTPHeaderField: "Authorization"),
               !authorization.isEmpty,
               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
@@ -28,6 +29,7 @@ actor HRAttendanceReadSharing {
         }
         guard let canonicalURL = components.string else { return nil }
         return authorization + "|" + canonicalURL + "|" + String(request.timeoutInterval)
+            + "|" + String(request.cachePolicy.rawValue)
     }
 
     func data(key: String, fetch: @escaping @Sendable () async throws -> Data) async throws -> Data {

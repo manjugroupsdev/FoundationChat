@@ -31,6 +31,8 @@ struct HRAttendanceReadSharingTests {
 
     static func main() async throws {
         precondition(HRAttendanceReadSharing.key(for: request("/api/hr/attendance/today")) != nil)
+        precondition(HRAttendanceReadSharing.key(for: request("/api/hr/attendance/home-fence")) != nil)
+        precondition(HRAttendanceReadSharing.key(for: request("/api/hr/shifts/today?staffId=self&date=2026-12-04")) != nil)
         precondition(HRAttendanceReadSharing.key(for: request("/api/hr/attendance/my?fromDate=2026-11-01&toDate=2026-11-19")) != nil,
                      "Monthly attendance must share overlapping reads")
         let range = "/api/hr/attendance/my?fromDate=2026-11-01&toDate=2026-11-19"
@@ -51,6 +53,9 @@ struct HRAttendanceReadSharingTests {
         var deadline = request(range)
         deadline.timeoutInterval = 15
         precondition(key != HRAttendanceReadSharing.key(for: deadline))
+        var differentCachePolicy = request(range)
+        differentCachePolicy.cachePolicy = .reloadIgnoringLocalCacheData
+        precondition(key != HRAttendanceReadSharing.key(for: differentCachePolicy))
         precondition(HRRefreshPolicy.intervalNanoseconds == 180_000_000_000)
         for selected in [false, true] {
             for foreground in [false, true] {

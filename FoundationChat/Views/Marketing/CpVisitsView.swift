@@ -756,15 +756,18 @@ struct CpVisitsView: View {
     @MainActor
     private func openClockInRespectingHomeFence() async {
         guard let token = authStore.currentSession?.token else { return }
+        let owner = authStore.captureReadOwner()
         isCheckingHomeFence = true
         defer { isCheckingHomeFence = false }
         let fence = try? await HRConvexAPIService.getHomeFence(token: token)
+        guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
         guard let fence, fence.enabled, let lat = fence.lat, let lng = fence.lng else {
             showPunchIn = true
             return
         }
         do {
             let current = try await OneShotLocationReader.requestLocation()
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
             let home = CLLocation(latitude: lat, longitude: lng)
             if current.distance(from: home) <= Double(fence.radiusMeters) {
                 showHomeFenceWarning = true
@@ -772,6 +775,7 @@ struct CpVisitsView: View {
                 showPunchIn = true
             }
         } catch {
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
             showPunchIn = true
         }
     }

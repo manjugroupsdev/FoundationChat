@@ -20,6 +20,9 @@ run() {
     RUNS=$((RUNS + 1))
 }
 run HRAttendanceReadSharingTests FoundationChat/Services/HRAttendanceReadSharing.swift
+run AttendanceReadBatchTests FoundationChat/Services/AttendanceReadBatch.swift
+run LocationReadOperationTests FoundationChat/Services/LocationReadOperation.swift
+run SessionReadAdmissionTests FoundationChat/Services/SessionReadAdmission.swift
 run ScreenReadRefreshTests FoundationChat/Services/ScreenReadRefreshPolicy.swift
 run ChatPollingBackoffTests FoundationChat/Services/ChatPollingBackoff.swift
 run SessionInvalidationBoundaryTests FoundationChat/Auth/SessionInvalidationBus.swift

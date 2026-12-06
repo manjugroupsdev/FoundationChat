@@ -1089,7 +1089,9 @@ enum HRConvexAPIService {
     }
 
     static func getHomeFence(token: String) async throws -> ConvexHomeFence? {
-        let data = try await get(path: "/api/hr/attendance/home-fence", token: token)
+        // This optional local precheck must not hold camera entry for the
+        // default network timeout. The punch mutation remains the final fence.
+        let data = try await get(path: "/api/hr/attendance/home-fence", token: token, timeout: 8)
         let wrapper = try await decode(HomeFenceResponse.self, from: data)
         guard wrapper.success else { throw HRConvexAPIError.server(wrapper.error ?? "Failed to load home fence") }
         return wrapper.fence
@@ -1610,8 +1612,11 @@ enum HRConvexAPIService {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         // The server marks these `private, max-age=15`; honouring that served a
         // pre-punch answer right after a clock-in or clock-out.
-        if let sharingKey = HRAttendanceReadSharing.key(for: request) {
+        if ["/api/hr/attendance/today", "/api/hr/attendance/day-sessions",
+            "/api/hr/attendance/my"].contains(url.path) {
             request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
+        if let sharingKey = HRAttendanceReadSharing.key(for: request) {
             // Home, HR and tracking can ask for the same attendance concurrently.
             // Share the read only while it is in flight; never cache punch status.
             let shared = request

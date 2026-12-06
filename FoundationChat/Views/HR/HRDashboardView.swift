@@ -38,6 +38,11 @@ struct HRDashboardView: View {
     @State private var homeFence: ConvexHomeFence?
     @State private var showHomeFenceWarning = false
     @State private var isCheckingHomeFence = false
+    @State private var clockInLocation: CLLocation?
+    @State private var todayReadID = UUID()
+    @State private var monthReadID = UUID()
+    @State private var shiftReadID = UUID()
+    @State private var fenceReadID = UUID()
     @State private var showOnDutySheet = false
     @State private var isOnDutyBusy = false
     @AppStorage("attendance.onDuty.active") private var isOnDuty = false
@@ -221,7 +226,7 @@ struct HRDashboardView: View {
                 }
             }
             .sheet(isPresented: $showPunchIn) {
-                PunchFlowView(mode: .punchIn) { Task { await reloadAll() } }
+                PunchFlowView(mode: .punchIn, initialLocation: clockInLocation) { Task { await reloadAll() } }
             }
             .sheet(isPresented: $showPunchOut) {
                 PunchFlowView(mode: .punchOut) {
@@ -870,12 +875,16 @@ struct HRDashboardView: View {
 
     @MainActor
     private func openClockInRespectingHomeFence() async {
+        guard !isCheckingHomeFence, let token = authStore.currentSession?.token else { return }
+        let owner = authStore.captureReadOwner()
         isCheckingHomeFence = true
+        clockInLocation = nil
         defer { isCheckingHomeFence = false }
 
         if homeFence == nil {
             await loadHomeFence()
         }
+        guard !Task.isCancelled, isDashboardVisible, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
 
         guard let fence = homeFence,
               fence.enabled,
@@ -888,6 +897,7 @@ struct HRDashboardView: View {
 
         do {
             let location = try await OneShotLocationReader.requestLocation()
+            guard !Task.isCancelled, isDashboardVisible, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
             let distance = Self.haversineMeters(
                 from: location.coordinate,
                 to: CLLocationCoordinate2D(latitude: lat, longitude: lng)
@@ -895,9 +905,13 @@ struct HRDashboardView: View {
             if distance <= Double(fence.radiusMeters) {
                 showHomeFenceWarning = true
             } else {
+                clockInLocation = location
                 showPunchIn = true
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, isDashboardVisible, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
             // Match Android's fail-open behavior when the policy cannot be
             // enforced locally; the server still remains the final guard.
             showPunchIn = true
@@ -907,16 +921,23 @@ struct HRDashboardView: View {
     @MainActor
     private func loadHomeFence() async {
         guard let token = authStore.currentSession?.token else { return }
-        homeFence = try? await HRConvexAPIService.getHomeFence(token: token)
+        let owner = authStore.captureReadOwner()
+        let request = UUID()
+        fenceReadID = request
+        let fence = try? await HRConvexAPIService.getHomeFence(token: token)
+        guard !Task.isCancelled, request == fenceReadID, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
+        homeFence = fence
     }
 
     @MainActor
     private func startOnDuty(_ request: OnDutyStartRequest) async {
         guard let token = authStore.currentSession?.token else { return }
+        let owner = authStore.captureReadOwner()
         isOnDutyBusy = true
         defer { isOnDutyBusy = false }
         do {
             let location = try? await OneShotLocationReader.requestLocation()
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
             let tripId = try await HRConvexAPIService.startOnDutyTrip(
                 token: token,
                 latitude: location?.coordinate.latitude,
@@ -929,6 +950,7 @@ struct HRDashboardView: View {
                 vehicleOwnership: request.vehicleOwnership,
                 vehicleType: request.vehicleType
             )
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner) else { return }
             onDutyTripId = tripId
             // Tag the GeoTrack stream with this trip so its points — and so its
             // distance — are attributed to the on-duty trip instead of counting
@@ -937,6 +959,7 @@ struct HRDashboardView: View {
             isOnDuty = true
             showOnDutySheet = false
         } catch {
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner) else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -944,20 +967,24 @@ struct HRDashboardView: View {
     @MainActor
     private func completeOnDuty() async {
         guard let token = authStore.currentSession?.token else { return }
+        let owner = authStore.captureReadOwner()
         isOnDutyBusy = true
         defer { isOnDutyBusy = false }
         do {
             let location = try? await OneShotLocationReader.requestLocation()
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner), authStore.currentSession?.token == token else { return }
             try await HRConvexAPIService.completeOnDutyTrip(
                 token: token,
                 tripId: onDutyTripId.nilIfBlank,
                 latitude: location?.coordinate.latitude,
                 longitude: location?.coordinate.longitude
             )
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner) else { return }
             onDutyTripId = ""
             TrackingContextStore.end(.onDuty)
             isOnDuty = false
         } catch {
+            guard !Task.isCancelled, authStore.readOwnerIsCurrent(owner) else { return }
             // Android clears local state even if the network call fails so the
             // user does not get stuck on a stale On Duty pill.
             onDutyTripId = ""
@@ -989,9 +1016,10 @@ struct HRDashboardView: View {
     private func reloadAll() async {
         activeReloads += 1
         defer { activeReloads -= 1 }
-        await authStore.refreshIAMPermissions()
-        guard !Task.isCancelled else { return }
         await withTaskGroup(of: Void.self) { group in
+            // Keep the permission refresh, but it is not a prerequisite for
+            // these four self-bound display reads. No Team/All fan-out here.
+            group.addTask { await self.authStore.refreshIAMPermissions() }
             group.addTask { await self.loadToday() }
             group.addTask { await self.loadTodayShift() }
             group.addTask { await self.loadMonthHistory() }
@@ -1002,12 +1030,19 @@ struct HRDashboardView: View {
     @MainActor
     private func loadTodayShift() async {
         guard let session = authStore.currentSession else { return }
+        let owner = authStore.captureReadOwner()
+        let request = UUID()
+        shiftReadID = request
+        let day = todayDateKey
         let staffId = session.user.staffId ?? session.user._id
-        todayShift = try? await HRConvexAPIService.getTodayShift(
+        let shift = try? await HRConvexAPIService.getTodayShift(
             token: session.token,
             staffId: staffId,
-            date: todayDateKey
+            date: day
         )
+        guard !Task.isCancelled, request == shiftReadID, day == todayDateKey,
+              authStore.readOwnerIsCurrent(owner) else { return }
+        todayShift = shift
     }
 
     @MainActor
@@ -1029,11 +1064,17 @@ struct HRDashboardView: View {
     @MainActor
     private func loadToday() async {
         guard let token = authStore.currentSession?.token else { return }
+        let owner = authStore.captureReadOwner()
+        let day = todayDateKey
+        let request = UUID()
+        todayReadID = request
         // Refresh the offline-punch overlay first — cheap, local, and it must
         // reflect a punch queued moments ago even when the network calls below
         // fail (that failure is exactly when the queue matters).
         let queued = await PendingPunchStore.shared.listAll()
-        queuedPunchesToday = queued.filter { $0.clientPunchTime.hasPrefix(todayDateKey) }
+        guard !Task.isCancelled, request == todayReadID, day == todayDateKey,
+              authStore.readOwnerIsCurrent(owner) else { return }
+        queuedPunchesToday = queued.filter { $0.clientPunchTime.hasPrefix(day) }
         let cacheKey = todayCacheKey()
         // Cache-first: on an OFFLINE cold start, paint the last-known today
         // status immediately instead of the empty default (which reads as
@@ -1047,7 +1088,7 @@ struct HRDashboardView: View {
             // Not `async let … = try?`: that pairing has crashed on devices when the
             // screen's task is cancelled mid-load (Swift async-let allocator trap).
             let sessionsRequest = Task {
-                try? await HRConvexAPIService.getDaySessions(token: token, date: todayDateKey)
+                try? await HRConvexAPIService.getDaySessions(token: token, date: day)
             }
             defer { sessionsRequest.cancel() }
             let attendanceRequest = Task { try await HRConvexAPIService.getTodayAttendance(token: token) }
@@ -1056,12 +1097,15 @@ struct HRDashboardView: View {
             let fetchedSessions = await sessionsRequest.value
             let fetched = try await attendanceRequest.value
             try Task.checkCancellation()
+            guard request == todayReadID, day == todayDateKey,
+                  authStore.readOwnerIsCurrent(owner) else { return }
             if let fetchedSessions { todayDaySessions = fetchedSessions }
             todayAttendance = fetched
             // Persist the authoritative snapshot for the next offline launch.
             if let key = cacheKey { LocalCache.put(key, fetched) }
         } catch {
-            guard !Self.isCancellation(error) else { return }
+            guard !Self.isCancellation(error), request == todayReadID, day == todayDateKey,
+                  authStore.readOwnerIsCurrent(owner) else { return }
             // Offline / failed: keep the cached status painted above rather than
             // clearing it. Only surface the error banner.
             errorMessage = error.localizedDescription
@@ -1071,8 +1115,12 @@ struct HRDashboardView: View {
     @MainActor
     private func loadMonthHistory(showLoader: Bool = true) async {
         guard let token = authStore.currentSession?.token else { return }
+        let owner = authStore.captureReadOwner()
+        let request = UUID()
+        monthReadID = request
+        let day = todayDateKey
         if showLoader { isLoading = true }
-        defer { if showLoader { isLoading = false } }
+        defer { if showLoader, request == monthReadID { isLoading = false } }
 
         let calendar = Calendar.current
         let now = Date()
@@ -1096,12 +1144,15 @@ struct HRDashboardView: View {
                 fromDate: formatter.string(from: firstOfMonth),
                 toDate: formatter.string(from: now)
             )
+            guard !Task.isCancelled, request == monthReadID, day == todayDateKey,
+                  authStore.readOwnerIsCurrent(owner) else { return }
             historyRecords = fillMonthGaps(records, from: firstOfMonth, to: now)
                 .sorted { ($0.date ?? "") > ($1.date ?? "") }
             // Persist a non-empty authoritative month for offline paints.
             if !records.isEmpty, let key = cacheKey { LocalCache.put(key, records) }
         } catch {
-            guard !Self.isCancellation(error) else { return }
+            guard !Self.isCancellation(error), request == monthReadID, day == todayDateKey,
+                  authStore.readOwnerIsCurrent(owner) else { return }
             // Offline / failed: keep the cached month painted above rather than
             // collapsing to all-Absent.
             errorMessage = error.localizedDescription
@@ -1172,10 +1223,12 @@ struct HRDashboardView: View {
 @MainActor
 final class OneShotLocationReader: NSObject, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
-    private var continuation: CheckedContinuation<CLLocation, Error>?
+    private let operation = LocationReadOperation<CLLocation>()
+    private var requested = false
 
     static func requestLocation() async throws -> CLLocation {
         let reader = OneShotLocationReader()
+        defer { withExtendedLifetime(reader) {} }
         return try await reader.location()
     }
 
@@ -1186,32 +1239,38 @@ final class OneShotLocationReader: NSObject, CLLocationManagerDelegate {
     }
 
     private func location() async throws -> CLLocation {
-        try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
+        try await operation.value(start: {
             switch manager.authorizationStatus {
             case .notDetermined:
                 manager.requestWhenInUseAuthorization()
             case .authorizedAlways, .authorizedWhenInUse:
-                manager.requestLocation()
+                startRequest()
             default:
-                continuation.resume(throwing: CLError(.denied))
-                self.continuation = nil
+                operation.finish(.failure(CLError(.denied)))
             }
-        }
+        }, stop: { [manager] in manager.stopUpdatingLocation() })
+    }
+
+    private func startRequest() {
+        guard operation.isPending, !requested else { return }
+        requested = true
+        operation.armDeadline()
+        manager.requestLocation()
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let location = locations.last else { return }
         Task { @MainActor in
-            continuation?.resume(returning: location)
-            continuation = nil
+            guard PunchLocationFix.isUsable(latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude, accuracy: location.horizontalAccuracy,
+                timestamp: location.timestamp) else { return }
+            operation.finish(.success(location))
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
-            continuation?.resume(throwing: error)
-            continuation = nil
+            operation.finish(.failure(error))
         }
     }
 
@@ -1219,10 +1278,9 @@ final class OneShotLocationReader: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in
             switch manager.authorizationStatus {
             case .authorizedAlways, .authorizedWhenInUse:
-                manager.requestLocation()
+                startRequest()
             case .denied, .restricted:
-                continuation?.resume(throwing: CLError(.denied))
-                continuation = nil
+                operation.finish(.failure(CLError(.denied)))
             default:
                 break
             }
