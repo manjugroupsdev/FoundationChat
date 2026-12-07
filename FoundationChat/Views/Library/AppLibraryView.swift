@@ -552,6 +552,18 @@ private struct AppLibrarySection: Identifiable {
             canAny(["marketing.siteVisits.view"])
                 ? .init(title: "Site Visits", icon: "AppLibraryIconAppsFieldVisits", destination: .siteVisits)
                 : nil,
+            // SV Analysis — the day's SVs by status and AVP (web Site Visit
+            // Analysis). Read-only; same gate as Site Visits.
+            canAny(["marketing.siteVisits.view"])
+                ? .init(
+                    title: "SV Analysis",
+                    icon: "sf:chart.bar.xaxis",
+                    destination: .svAnalysis,
+                    systemIcon: "chart.bar.xaxis",
+                    iconTint: Color(hex: 0x0B61CA),
+                    iconBackground: Color.adaptiveTint(0xEAF4FF)
+                )
+                : nil,
             canAny(["telecaller.externalLeads.viewOwn", "telecaller.externalLeads.viewAll"])
                 ? .init(title: "Leads", icon: "AppLibraryIconAppsLeads", destination: .leads)
                 : nil,
@@ -868,6 +880,7 @@ private enum AppLibraryDestination: String {
     case cpVisits
     case cpApprovals
     case svApprovals
+    case svAnalysis
     case leads
     case dialer
     case myWork
@@ -915,6 +928,8 @@ private enum AppLibraryDestination: String {
                 CpApprovalQueueView()
             case .svApprovals:
                 SvApprovalQueueView()
+            case .svAnalysis:
+                SvAnalysisView()
             case .leads:
                 MyLeadsView()
             case .dialer:

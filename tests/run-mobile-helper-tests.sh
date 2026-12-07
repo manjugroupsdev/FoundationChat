@@ -56,5 +56,6 @@ run PunchPlaceLabelTests FoundationChat/Services/PunchPlaceLabel.swift
 run SvFlowRulesTests FoundationChat/Utilities/SvFlowRules.swift
 run BookingLayoutRulesTests FoundationChat/Utilities/BookingLayoutRules.swift
 run BookingSourceRulesTests FoundationChat/Utilities/BookingSourceRules.swift
+run SvAnalysisRulesTests FoundationChat/Utilities/SvAnalysisRules.swift
 run DictationTranscriptTests FoundationChat/Services/VisitAudio/DictationTranscript.swift
 echo "All $RUNS standalone mobile helper harnesses passed. Not a native archive or iPhone UI test."
