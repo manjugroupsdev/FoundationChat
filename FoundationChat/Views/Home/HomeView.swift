@@ -123,6 +123,7 @@ struct HomeView: View {
                     .refreshable {
                         teamPerformanceRefresh += 1
                         await reload()
+                        await LensMeStore.shared.refresh(authStore, force: true)
                     }
                     .ignoresSafeArea(edges: .top)
                     .onScrollGeometryChange(for: CGFloat.self) { geometry in
@@ -630,7 +631,9 @@ struct HomeView: View {
     // MARK: - Content
 
     private var contentArea: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Pinned Lens face-enrollment task (hidden until /api/lens/me is deployed and set).
+            LensEnrollTaskCard(isActive: shouldRefreshHome)
             if canViewManagementDashboard {
                 managementDashboardSection
                     .padding(.top, 18)

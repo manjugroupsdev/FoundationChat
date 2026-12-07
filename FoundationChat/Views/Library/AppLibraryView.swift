@@ -11,9 +11,16 @@ struct AppLibraryView: View {
     /// Open SV approvals waiting on this GM (badge + shows the row even
     /// without marketing.siteVisits.confirm, like Android).
     @State private var pendingSvApprovals = 0
+    /// Lens self-enrollment: the "My face enrollment" tile shows only once
+    /// GET /api/lens/me has succeeded (cached per staff member).
+    @State private var lensMe = LensMeStore.shared
 
     private var sections: [AppLibrarySection] {
-        AppLibrarySection.makeSections(authStore: authStore, pendingSvApprovals: pendingSvApprovals)
+        AppLibrarySection.makeSections(
+            authStore: authStore,
+            pendingSvApprovals: pendingSvApprovals,
+            lensSelfSupported: lensMe.supported
+        )
     }
 
     private var availableFilters: [AppLibraryFilter] {
@@ -60,6 +67,9 @@ struct AppLibraryView: View {
             .toolbarColorScheme(.dark, for: .navigationBar)
             .task {
                 await refreshPermissions()
+            }
+            .task {
+                await lensMe.refresh(authStore)
             }
             .onAppear {
                 restartEntranceAnimation()
@@ -432,7 +442,11 @@ private struct AppLibrarySection: Identifiable {
     var iconBackground: Color? = nil
     let items: [AppLibraryItem]
 
-    static func makeSections(authStore: AuthStore, pendingSvApprovals: Int = 0) -> [AppLibrarySection] {
+    static func makeSections(
+        authStore: AuthStore,
+        pendingSvApprovals: Int = 0,
+        lensSelfSupported: Bool = false
+    ) -> [AppLibrarySection] {
         func canAny(_ permissions: [String]) -> Bool {
             permissions.isEmpty || permissions.contains { authStore.hasPermission($0) }
         }
@@ -454,6 +468,12 @@ private struct AppLibrarySection: Identifiable {
             .lowercased() ?? ""
         let isTelesalesRestricted = normalizedDesignation.contains("lead management executive")
             || normalizedDesignation.contains("telesales")
+
+        let lensTile = LensSelfEnrollRules.lensTile(
+            role: authStore.currentSession?.user.role,
+            permissions: authStore.iamPermissions,
+            selfSupported: lensSelfSupported
+        )
 
         let hrItems: [AppLibraryItem] = [
             canAny(["attendance.view", "attendance.viewAll"])
@@ -488,9 +508,12 @@ private struct AppLibrarySection: Identifiable {
                     iconBackground: Color.adaptiveTint(0xF4F3FF)
                 )
                 : nil,
-            // Lens face enrollment: super admins or an explicit `lens.enroll`
-            // grant only (never the broad isAdmin flag). Server enforces the same.
-            isSuperAdmin || authStore.iamPermissions.contains("lens.enroll")
+            // Lens face enrollment. Managers (super admin or the explicit
+            // `lens.reenroll` grant, never the broad isAdmin flag) get the staff
+            // list; legacy `lens.enroll` holders keep it only until
+            // /api/lens/me is deployed. Everyone else gets "My face
+            // enrollment", once /me has succeeded.
+            lensTile == .staffList
                 ? .init(
                     title: "Lens Enrollment",
                     icon: "sf:faceid",
@@ -499,7 +522,16 @@ private struct AppLibrarySection: Identifiable {
                     iconTint: Color(hex: 0x0B61CA),
                     iconBackground: Color.adaptiveTint(0xEAF4FF)
                 )
-                : nil
+                : (lensTile == .myEnrollment
+                    ? .init(
+                        title: "My Face Enrollment",
+                        icon: "sf:faceid",
+                        destination: .lensSelf,
+                        systemIcon: "faceid",
+                        iconTint: Color(hex: 0x0B61CA),
+                        iconBackground: Color.adaptiveTint(0xEAF4FF)
+                    )
+                    : nil)
         ].compactMap(\.self)
 
         let taskManagerItems: [AppLibraryItem] = [
@@ -876,6 +908,7 @@ private enum AppLibraryDestination: String {
     case loans
     case security
     case lensEnrollment
+    case lensSelf
     case siteVisits
     case cpVisits
     case cpApprovals
@@ -920,6 +953,8 @@ private enum AppLibraryDestination: String {
                 StaffSecurityView()
             case .lensEnrollment:
                 LensEnrollmentView()
+            case .lensSelf:
+                LensMyEnrollmentView()
             case .siteVisits:
                 SiteVisitsView()
             case .cpVisits:

@@ -10,6 +10,130 @@ import Foundation
 //   GET  /api/lens/captures?staffId=   (saved photos)
 //   POST /api/lens/captures/delete   { captureId } | { staffId, all: true }   (never Lens)
 //   POST /api/lens/captures/retake   { staffId, photo: { pose, mimeType, dataBase64 } }
+//
+// Self-enrollment / controlled re-enroll (docs/lens-self-enrollment-web-api.md).
+// 404 on GET /api/lens/me = not deployed: the apps hide all of this.
+//   GET  /api/lens/me
+//   POST /api/lens/reenroll/request          { all, poses, reason }
+//   POST /api/lens/reenroll/request/cancel   { requestId }
+//   GET  /api/lens/reenroll/requests?status=pending|all&cursor=&limit=
+//   POST /api/lens/reenroll/requests/decide  { requestId, approve, note }
+//   POST /api/lens/reenroll/grant            { items: [{ staffId, all, poses }], note }
+//   POST /api/lens/reenroll/revoke           { staffIds }
+// Every new field is optional so old / partial server JSON still decodes.
+
+/// An open re-enroll grant (`reenroll` in /me, staff and captures).
+nonisolated struct LensReenrollGrant: Decodable, Sendable, Equatable {
+    let grantId: String?
+    let all: Bool?
+    let poses: [String]?
+    let note: String?
+    let grantedByName: String?
+    let grantedAt: Double?
+
+    var facts: LensGrantFacts { LensGrantFacts(all: all ?? false, poses: poses ?? []) }
+    var summary: String { LensSelfEnrollRules.posesSummary(all: all ?? false, poses: poses ?? []) }
+}
+
+/// A re-enroll request (`request` in /me, `reenrollRequest` on staff / captures).
+nonisolated struct LensReenrollRequest: Decodable, Sendable, Equatable {
+    let requestId: String?
+    let status: String?
+    let all: Bool?
+    let poses: [String]?
+    let reason: String?
+    let requestedAt: Double?
+    let decidedByName: String?
+    let decidedAt: Double?
+    let decisionNote: String?
+
+    var facts: LensRequestFacts {
+        LensRequestFacts(status: status ?? "", all: all ?? false, poses: poses ?? [], decisionNote: decisionNote)
+    }
+    var isPending: Bool { facts.isPending }
+    var summary: String { LensSelfEnrollRules.posesSummary(all: all ?? false, poses: poses ?? []) }
+}
+
+/// GET /api/lens/me: the signed-in staff member's own Lens state.
+nonisolated struct LensMe: Decodable, Sendable, Equatable {
+    let success: Bool?
+    let staffId: String?
+    let employeeCode: String?
+    let name: String?
+    let canManage: Bool?
+    let selfEnrollRequired: Bool?
+    let task: String?
+    let enrollment: LensStaffEnrollment?
+    let captures: [LensCapture]?
+    let reenroll: LensReenrollGrant?
+    let request: LensReenrollRequest?
+
+    var normalizedTask: String? { LensSelfEnrollRules.task(task) }
+}
+
+/// One row of the managers' request queue.
+nonisolated struct LensRequestQueueItem: Decodable, Sendable, Equatable, Identifiable {
+    let requestId: String?
+    let staffId: String?
+    let employeeCode: String?
+    let name: String?
+    let department: String?
+    let designation: String?
+    let photoUrl: String?
+    let all: Bool?
+    let poses: [String]?
+    let reason: String?
+    let requestedAt: Double?
+    let status: String?
+
+    var id: String { requestId ?? "\(staffId ?? "?")-\(requestedAt ?? 0)" }
+    var isPending: Bool { LensSelfEnrollRules.normalized(status) == "pending" }
+    var summary: String { LensSelfEnrollRules.posesSummary(all: all ?? false, poses: poses ?? []) }
+    var displayName: String {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Unnamed staff" : trimmed
+    }
+    var initials: String {
+        let parts = displayName.split(whereSeparator: { $0 == " " || $0 == "." }).prefix(2)
+        let letters = parts.compactMap { $0.first.map(String.init) }.joined()
+        return letters.isEmpty ? "?" : letters.uppercased()
+    }
+}
+
+nonisolated struct LensRequestsPage: Decodable, Sendable {
+    let items: [LensRequestQueueItem]?
+    let nextCursor: String?
+    let pendingCount: Int?
+}
+
+nonisolated struct LensGrantSkip: Decodable, Sendable, Equatable {
+    let staffId: String?
+    let reason: String?
+}
+
+nonisolated struct LensGrantResult: Decodable, Sendable {
+    let granted: Int?
+    let skipped: [LensGrantSkip]?
+}
+
+nonisolated struct LensRevokeResult: Decodable, Sendable {
+    let revoked: Int?
+}
+
+nonisolated struct LensRequestResult: Decodable, Sendable {
+    let request: LensReenrollRequest?
+}
+
+/// One staff member in POST /api/lens/reenroll/grant.
+nonisolated struct LensGrantItem: Sendable, Equatable {
+    let staffId: String
+    let all: Bool
+    let poses: [String]
+
+    var json: [String: Any] {
+        all ? ["staffId": staffId, "all": true] : ["staffId": staffId, "all": false, "poses": poses]
+    }
+}
 
 nonisolated struct LensStaffEnrollment: Decodable, Sendable, Equatable {
     let faceSamples: Int?
@@ -29,8 +153,13 @@ nonisolated struct LensStaff: Decodable, Identifiable, Sendable, Equatable {
     /// Live photos saved on the profile, and how many still wait for Lens.
     let savedPhotos: Int?
     let pendingPhotos: Int?
+    /// Open re-enroll grant / pending request (new server only).
+    var reenroll: LensReenrollGrant? = nil
+    var reenrollRequest: LensReenrollRequest? = nil
 
     var id: String { staffId }
+    var hasOpenReenroll: Bool { reenroll != nil }
+    var hasPendingRequest: Bool { reenrollRequest?.isPending == true }
     var waitingPhotos: Int { pendingPhotos ?? 0 }
 
     var displayName: String {
@@ -56,6 +185,8 @@ nonisolated struct LensStaff: Decodable, Identifiable, Sendable, Equatable {
 nonisolated struct LensStaffPage: Decodable, Sendable {
     let items: [LensStaff]
     let nextCursor: String?
+    /// Pending re-enroll requests (new server only; managers).
+    let pendingRequestCount: Int?
 }
 
 nonisolated struct LensFailedPhoto: Decodable, Sendable, Identifiable, Equatable {
@@ -91,6 +222,8 @@ nonisolated struct LensCapture: Decodable, Sendable, Identifiable, Equatable {
     let capturedAt: Double?
     let capturedByName: String?
     let url: String?
+    /// This pose is in the open re-enroll grant (new server only).
+    var reenroll: Bool? = nil
 
     var id: String { captureId }
     var inLens: Bool { lensStatus == "enrolled" }
@@ -99,6 +232,9 @@ nonisolated struct LensCapture: Decodable, Sendable, Identifiable, Equatable {
 nonisolated struct LensCapturesPage: Decodable, Sendable {
     let enrollment: LensStaffEnrollment?
     let captures: [LensCapture]?
+    /// Open grant / pending request for this staff member (new server only).
+    let reenroll: LensReenrollGrant?
+    let reenrollRequest: LensReenrollRequest?
 }
 
 nonisolated struct LensDeleteResult: Decodable, Sendable {
@@ -123,6 +259,11 @@ nonisolated enum LensEnrollError: LocalizedError, Sendable {
 
     var code: String? {
         if case .server(_, let code, _, _) = self { return code }
+        return nil
+    }
+
+    var status: Int? {
+        if case .server(let status, _, _, _) = self { return status }
         return nil
     }
 
@@ -221,6 +362,61 @@ nonisolated enum LensEnrollmentAPIService {
         let json = try JSONSerialization.data(withJSONObject: body)
         let data = try await send(path: "/api/lens/captures/retake", token: token, method: "POST", body: json, timeout: 120)
         return try JSONDecoder().decode(LensEnrollResult.self, from: data)
+    }
+
+    // MARK: Self-enrollment / re-enroll (new routes; 404 = not deployed)
+
+    /// The signed-in staff member's own Lens state. A 404 means the route isn't deployed.
+    static func me(token: String) async throws -> LensMe {
+        let data = try await retryingBusy { try await send(path: "/api/lens/me", token: token) }
+        return try JSONDecoder().decode(LensMe.self, from: data)
+    }
+
+    /// Staff asks for a re-enroll: all photos, or these poses; reason optional (≤300).
+    static func requestReenroll(token: String, all: Bool, poses: [String], reason: String?) async throws -> LensReenrollRequest? {
+        var body: [String: Any] = ["all": all, "poses": all ? [] : poses]
+        if let reason, !reason.isEmpty { body["reason"] = reason }
+        let json = try JSONSerialization.data(withJSONObject: body)
+        let data = try await send(path: "/api/lens/reenroll/request", token: token, method: "POST", body: json)
+        return (try? JSONDecoder().decode(LensRequestResult.self, from: data))?.request
+    }
+
+    static func cancelRequest(token: String, requestId: String) async throws {
+        let json = try JSONSerialization.data(withJSONObject: ["requestId": requestId])
+        _ = try await send(path: "/api/lens/reenroll/request/cancel", token: token, method: "POST", body: json)
+    }
+
+    /// Managers' queue: `pending` (default) or `all` (last 30 days).
+    static func requests(token: String, status: String = "pending", cursor: String?, limit: Int = 50) async throws -> LensRequestsPage {
+        var items = [URLQueryItem(name: "status", value: status), URLQueryItem(name: "limit", value: String(limit))]
+        if let cursor, !cursor.isEmpty { items.append(URLQueryItem(name: "cursor", value: cursor)) }
+        let data = try await retryingBusy {
+            try await send(path: "/api/lens/reenroll/requests", token: token, queryItems: items)
+        }
+        return try JSONDecoder().decode(LensRequestsPage.self, from: data)
+    }
+
+    static func decide(token: String, requestId: String, approve: Bool, note: String?) async throws {
+        var body: [String: Any] = ["requestId": requestId, "approve": approve]
+        if let note, !note.isEmpty { body["note"] = note }
+        let json = try JSONSerialization.data(withJSONObject: body)
+        _ = try await send(path: "/api/lens/reenroll/requests/decide", token: token, method: "POST", body: json)
+    }
+
+    /// Managers enable re-enroll for one or many staff (1...200 items).
+    static func grant(token: String, items: [LensGrantItem], note: String? = nil) async throws -> LensGrantResult {
+        var body: [String: Any] = ["items": items.map(\.json)]
+        if let note, !note.isEmpty { body["note"] = note }
+        let json = try JSONSerialization.data(withJSONObject: body)
+        let data = try await send(path: "/api/lens/reenroll/grant", token: token, method: "POST", body: json)
+        return (try? JSONDecoder().decode(LensGrantResult.self, from: data)) ?? LensGrantResult(granted: nil, skipped: nil)
+    }
+
+    /// Managers turn re-enroll off for these staff.
+    static func revoke(token: String, staffIds: [String]) async throws -> Int {
+        let json = try JSONSerialization.data(withJSONObject: ["staffIds": staffIds])
+        let data = try await send(path: "/api/lens/reenroll/revoke", token: token, method: "POST", body: json)
+        return (try? JSONDecoder().decode(LensRevokeResult.self, from: data))?.revoked ?? staffIds.count
     }
 
     /// The prod server sometimes answers 429 (too many requests at once) or a
@@ -331,6 +527,12 @@ nonisolated enum LensMessages {
             return "The face service rejected the request. Contact admin."
         case "LENS_NOT_READY":
             return "The face service is starting up. Try again in a few seconds."
+        case "REENROLL_PENDING":
+            return "A re-enroll request is already waiting for approval."
+        case "REENROLL_OPEN":
+            return "Re-enroll is already enabled. Retake your photos from My face enrollment."
+        case "NOT_ENABLED":
+            return "Re-enroll isn't enabled for this photo. Request a re-enroll first."
         default:
             return nil
         }

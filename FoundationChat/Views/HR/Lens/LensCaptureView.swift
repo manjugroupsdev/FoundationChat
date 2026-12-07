@@ -44,6 +44,8 @@ struct LensCaptureView: View {
     let targets: [LensPose]
     /// Optional poses may skip themselves (off for a single-photo retake).
     var allowSkip = true
+    /// Self-enrollment: start on the front camera (the staff member records themselves).
+    var startFront = false
     let onDone: ([LensPose: LensShot]) -> Void
     let onCancel: () -> Void
 
@@ -92,6 +94,7 @@ struct LensCaptureView: View {
         }
         .statusBarHidden()
         .onAppear {
+            if startFront && !model.usingFront { model.switchCamera() }
             model.engine.reset(targets: targets)
             model.engine.start()
             withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { arrowPhase = true }

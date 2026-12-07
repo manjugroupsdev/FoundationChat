@@ -1,11 +1,22 @@
 import SwiftUI
 import UIKit
 
-/// Apps → HR → Lens Enrollment. Super admins and `lens.enroll` only (the
-/// server enforces the same rule). Pick a staff member, record the guided
-/// head turn, review the auto-captured photos and upload them.
+/// Apps → HR → Lens Enrollment. Lens managers (super admins and the explicit
+/// `lens.reenroll` grant), plus legacy `lens.enroll` holders until
+/// /api/lens/me is deployed (the server enforces the same rule). Pick a
+/// staff member, record the guided head turn, review the auto-captured photos
+/// and upload them. Once GET /api/lens/me is deployed, managers also get
+/// re-enroll chips, a multi-select (enable / turn off re-enroll) and the
+/// request queue.
 struct LensEnrollmentView: View {
     @Environment(AuthStore.self) private var authStore
+    @State private var lensMe = LensMeStore.shared
+    @State private var pendingRequestCount: Int?
+    @State private var selecting = false
+    @State private var selectedIds: Set<String> = []
+    @State private var showRequests = false
+    @State private var bulkConfirm: BulkAction?
+    @State private var bulkBusy = false
     @State private var items: [LensStaff] = []
     @State private var nextCursor: String?
     @State private var search = ""
@@ -16,8 +27,48 @@ struct LensEnrollmentView: View {
     @State private var selected: LensStaff?
     @State private var savedPhotosOf: LensStaff?
 
+    private enum BulkAction: String, Identifiable {
+        case enable, revoke
+        var id: String { rawValue }
+    }
+
+    /// New manager controls only once /api/lens/me answered (backend deployed),
+    /// and only for managers (a legacy `lens.enroll` holder never gets them).
+    private var featureOn: Bool {
+        lensMe.supported && LensSelfEnrollRules.isManager(
+            role: authStore.currentSession?.user.role, permissions: authStore.iamPermissions
+        )
+    }
+
     var body: some View {
         List {
+            if featureOn && !selecting {
+                Button { showRequests = true } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "tray.full")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(MconnectButtonStyle.primaryColor)
+                            .frame(width: 32, height: 32)
+                            .background(Color.adaptiveTint(0xEAF4FF), in: Circle())
+                        Text(pendingRequestCount.map { "Requests (\($0))" } ?? "Requests")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color.appPrimaryText)
+                        Text("Re-enroll")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.appSecondaryText)
+                        Spacer()
+                        if let count = pendingRequestCount, count > 0 {
+                            LensChip(text: "\(count) pending", tone: .warning)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.appTertiaryText)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(Color.appSurface)
+            }
             if !hasLoaded && isLoading {
                 ForEach(0..<8, id: \.self) { _ in LensStaffSkeletonRow() }
                     .listRowBackground(Color.appSurface)
@@ -29,13 +80,17 @@ struct LensEnrollmentView: View {
                 ForEach(items) { staff in
                     Button {
                         guard staff.canEnroll else { return }
+                        if selecting {
+                            if selectedIds.contains(staff.staffId) { selectedIds.remove(staff.staffId) } else { selectedIds.insert(staff.staffId) }
+                            return
+                        }
                         // Saved photos: Send to Lens, retake one or all, delete.
                         // Close the search keyboard before the camera / photos open.
                         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         // Saved photos or already in Lens: show what's there first, never straight to the camera.
                         if (staff.savedPhotos ?? 0) > 0 || staff.isEnrolled { savedPhotosOf = staff } else { selected = staff }
                     } label: {
-                        LensStaffRow(staff: staff)
+                        LensStaffRow(staff: staff, selected: selecting ? selectedIds.contains(staff.staffId) : nil)
                     }
                     .buttonStyle(.plain)
                     .disabled(!staff.canEnroll)
@@ -62,6 +117,43 @@ struct LensEnrollmentView: View {
             if hasLoaded { try? await Task.sleep(for: .milliseconds(350)) }
             guard !Task.isCancelled else { return }
             await reload()
+        }
+        .task { await lensMe.refresh(authStore) }
+        .toolbar {
+            if featureOn {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(selecting ? "Done" : "Select") {
+                        selecting.toggle()
+                        selectedIds = []
+                    }
+                    .disabled(bulkBusy)
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if selecting && featureOn { bulkBar }
+        }
+        .mconnectConfirm(
+            item: $bulkConfirm,
+            title: { $0 == .enable ? "Enable re-enroll (all photos)?" : "Turn off re-enroll?" },
+            message: { action in
+                let n = selectedIds.count
+                let who = n == 1 ? "1 staff member" : "\(n) staff members"
+                return action == .enable
+                    ? "\(who) get a Home task to retake all their face photos."
+                    : "Open re-enrolls for \(who) are closed. Their current photos stay."
+            },
+            confirmLabel: "Confirm",
+            destructive: false,
+            systemImage: "arrow.triangle.2.circlepath.camera"
+        ) { action in
+            Task { await runBulk(action) }
+        }
+        .sheet(isPresented: $showRequests) {
+            NavigationStack {
+                LensReenrollRequestsView { Task { await reload() } }
+            }
+            .environment(authStore)
         }
         .floaterAlert($errorMessage)
         .fullScreenCover(item: $savedPhotosOf) { staff in
@@ -99,6 +191,7 @@ struct LensEnrollmentView: View {
             let page = try await LensEnrollmentAPIService.staff(token: token, search: search, cursor: nil)
             items = page.items
             nextCursor = page.nextCursor
+            pendingRequestCount = page.pendingRequestCount
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
         } catch {
@@ -120,13 +213,80 @@ struct LensEnrollmentView: View {
             errorMessage = error.localizedDescription
         }
     }
+
+    private var bulkBar: some View {
+        VStack(spacing: 10) {
+            Text(selectedIds.isEmpty ? "Tap staff to select" : "\(selectedIds.count) selected")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.appSecondaryText)
+            Button { bulkConfirm = .enable } label: {
+                MconnectButtonLabel(bulkBusy ? "Working…" : "Enable re-enroll (all photos)", isLoading: bulkBusy)
+            }
+            .buttonStyle(.mconnect(.primary))
+            .disabled(selectedIds.isEmpty || bulkBusy)
+            Button("Turn off re-enroll") { bulkConfirm = .revoke }
+                .buttonStyle(.mconnect(.secondary))
+                .disabled(selectedIds.isEmpty || bulkBusy)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.bar)
+    }
+
+    private func runBulk(_ action: BulkAction) async {
+        guard !bulkBusy, let token = authStore.currentSession?.token else { return }
+        let ids = items.map(\.staffId).filter { selectedIds.contains($0) } + selectedIds.filter { id in !items.contains { $0.staffId == id } }
+        let batches = LensSelfEnrollRules.grantBatches(ids)
+        guard !batches.isEmpty else { return }
+        bulkBusy = true
+        defer { bulkBusy = false }
+        do {
+            switch action {
+            case .enable:
+                var granted = 0
+                var skipped = 0
+                for batch in batches {
+                    let result = try await LensEnrollmentAPIService.grant(
+                        token: token, items: batch.map { LensGrantItem(staffId: $0, all: true, poses: []) }
+                    )
+                    granted += result.granted ?? (batch.count - (result.skipped?.count ?? 0))
+                    skipped += result.skipped?.count ?? 0
+                }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                Floater.shared.success("Re-enroll enabled for \(granted) staff."
+                    + (skipped > 0 ? " \(skipped) skipped (inactive or no employee code)." : ""))
+            case .revoke:
+                var revoked = 0
+                for batch in batches {
+                    revoked += try await LensEnrollmentAPIService.revoke(token: token, staffIds: batch)
+                }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                Floater.shared.success(revoked == 0 ? "No open re-enroll to turn off." : "Re-enroll turned off for \(revoked) staff.")
+            }
+            selecting = false
+            selectedIds = []
+        } catch is CancellationError {
+            return
+        } catch {
+            Floater.shared.warning(error.localizedDescription)
+        }
+        await reload()
+    }
 }
 
 private struct LensStaffRow: View {
     let staff: LensStaff
+    /// Select mode: ticked or not (nil = not selecting).
+    var selected: Bool? = nil
 
     var body: some View {
         HStack(spacing: 12) {
+            if let selected {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundStyle(selected ? MconnectButtonStyle.primaryColor : Color.appTertiaryText)
+                    .accessibilityHidden(true)
+            }
             ConversationAvatarView(initials: staff.initials, source: staff.photoUrl, size: 44)
             VStack(alignment: .leading, spacing: 3) {
                 Text(staff.displayName)
@@ -137,6 +297,11 @@ private struct LensStaffRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(staff.canEnroll ? Color.appSecondaryText : Color(hex: 0xDC2626))
                     .lineLimit(1)
+                if staff.hasOpenReenroll {
+                    LensChip(text: "Re-enroll on", tone: .info)
+                } else if staff.hasPendingRequest {
+                    LensChip(text: "Re-enroll requested", tone: .warning)
+                }
             }
             Spacer(minLength: 8)
             badge
@@ -144,6 +309,7 @@ private struct LensStaffRow: View {
         .padding(.vertical, 4)
         .opacity(staff.canEnroll ? 1 : 0.55)
         .contentShape(Rectangle())
+        .accessibilityAddTraits(selected == true ? .isSelected : [])
     }
 
     private var subtitle: String {
@@ -204,12 +370,22 @@ struct LensEnrollmentFlowView: View {
     let single: LensPose?
     /// "Retake all": starts with Replace earlier photos on.
     let startReplace: Bool
+    /// The staff member enrolls themselves (front camera, own wording, no
+    /// "Re-enroll with Replace" escape: the server allows only what a grant enables).
+    let selfService: Bool
     let onFinished: () -> Void
 
-    init(staff: LensStaff, single: LensPose? = nil, startReplace: Bool = false, onFinished: @escaping () -> Void) {
+    init(
+        staff: LensStaff,
+        single: LensPose? = nil,
+        startReplace: Bool = false,
+        selfService: Bool = false,
+        onFinished: @escaping () -> Void
+    ) {
         self.staff = staff
         self.single = single
         self.startReplace = startReplace
+        self.selfService = selfService
         self.onFinished = onFinished
         _phase = State(initialValue: .capture(single.map { [$0] } ?? LensPose.guidedOrder))
         _replace = State(initialValue: startReplace && single == nil)
@@ -242,6 +418,7 @@ struct LensEnrollmentFlowView: View {
                     staffName: staff.displayName,
                     targets: targets,
                     allowSkip: single == nil,
+                    startFront: selfService,
                     onDone: { captured in
                         if single == nil && targets.count == LensPose.guidedOrder.count {
                             shots = captured
@@ -434,7 +611,7 @@ struct LensEnrollmentFlowView: View {
                     .foregroundStyle(ok ? Color(hex: 0x16A34A) : Color(hex: 0xD97706))
                     .symbolEffect(.bounce, value: ok)
                     .padding(.top, 24)
-                Text(ok ? "\(staff.displayName) is enrolled" : "Only \(result.addedSamples) of \(shots.count) photos were saved")
+                Text(ok ? (selfService ? "You're enrolled" : "\(staff.displayName) is enrolled") : "Only \(result.addedSamples) of \(shots.count) photos were saved")
                     .font(.system(size: 20, weight: .bold))
                     .multilineTextAlignment(.center)
                 Text(ok
@@ -455,7 +632,8 @@ struct LensEnrollmentFlowView: View {
                 if !ok {
                     Button("Record again") {
                         shots = [:]
-                        replace = false
+                        // Self re-enroll stays a replace (the grant allows only that).
+                        if !selfService { replace = false }
                         phase = .capture(allTargets)
                     }
                     .buttonStyle(.mconnect(.primary))
@@ -515,7 +693,9 @@ struct LensEnrollmentFlowView: View {
                 Text("Photos saved")
                     .font(.system(size: 20, weight: .bold))
                     .multilineTextAlignment(.center)
-                Text("Photos saved on \(staff.displayName)'s profile. Waiting for Lens.")
+                Text(selfService
+                     ? "Your photos are saved. Waiting for Lens."
+                     : "Photos saved on \(staff.displayName)'s profile. Waiting for Lens.")
                     .font(.system(size: 14))
                     .foregroundStyle(Color.appSecondaryText)
                     .multilineTextAlignment(.center)
@@ -555,7 +735,7 @@ struct LensEnrollmentFlowView: View {
         .background(Color.appScreenBackground)
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 10) {
-                if error?.code == "FACE_DOES_NOT_MATCH_EXISTING_ENROLLMENT" && !replace {
+                if error?.code == "FACE_DOES_NOT_MATCH_EXISTING_ENROLLMENT" && !replace && !selfService {
                     Button("Re-enroll with Replace") {
                         replace = true
                         Task { await upload() }
@@ -689,6 +869,23 @@ struct LensCapturesView: View {
     @State private var retakePose: LensPose?
     @State private var retakeAll = false
     @State private var confirmDelete: DeleteTarget?
+    // Re-enroll management (only once /api/lens/me is deployed).
+    @State private var lensMe = LensMeStore.shared
+    @State private var grant: LensReenrollGrant?
+    @State private var request: LensReenrollRequest?
+    @State private var selecting = false
+    @State private var pickedPoses: Set<String> = []
+
+    private var featureOn: Bool {
+        lensMe.supported && LensSelfEnrollRules.isManager(
+            role: authStore.currentSession?.user.role, permissions: authStore.iamPermissions
+        )
+    }
+
+    private func inGrant(_ pose: LensPose) -> Bool {
+        guard let grant else { return false }
+        return grant.all == true || LensSelfEnrollRules.orderedPoses(grant.poses ?? []).contains(pose.rawValue)
+    }
 
     private struct DeleteTarget: Identifiable {
         let captureId: String?
@@ -705,6 +902,7 @@ struct LensCapturesView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                reenrollBanners
                 Text(statusLine)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(waiting > 0 ? Color(hex: 0xB45309) : Color.appSecondaryText)
@@ -721,15 +919,27 @@ struct LensCapturesView: View {
             .redacted(reason: loaded ? [] : .placeholder)
         }
         .background(Color.appScreenBackground)
-        .safeAreaInset(edge: .bottom) { actions }
+        .safeAreaInset(edge: .bottom) {
+            if selecting && featureOn { selectActions } else { actions }
+        }
         .navigationTitle(staff.displayName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Close") { dismiss() }.disabled(busy != nil)
             }
+            if featureOn {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(selecting ? "Done" : "Select") {
+                        selecting.toggle()
+                        pickedPoses = []
+                    }
+                    .disabled(busy != nil || !loaded)
+                }
+            }
         }
         .task { await load() }
+        .task { await lensMe.refresh(authStore) }
         .floaterAlert($errorMessage)
         // Shared Mconnect confirm sheet (never the stock alert).
         .mconnectConfirm(
@@ -770,8 +980,9 @@ struct LensCapturesView: View {
 
     private func card(_ pose: LensPose) -> some View {
         let shot = photo(for: pose)
+        let picked = pickedPoses.contains(pose.rawValue)
         return VStack(alignment: .leading, spacing: 8) {
-            ZStack {
+            ZStack(alignment: .topTrailing) {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.appFieldBackground)
                 if let url = shot?.url.flatMap(URL.init(string:)) {
                     AsyncImage(url: url) { image in
@@ -779,34 +990,177 @@ struct LensCapturesView: View {
                     } placeholder: {
                         ProgressView()
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 } else {
                     Text("No photo")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.appTertiaryText)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                if selecting {
+                    Image(systemName: picked ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(picked ? MconnectButtonStyle.primaryColor : Color.white)
+                        .shadow(color: .black.opacity(0.35), radius: 3)
+                        .padding(8)
+                } else if inGrant(pose) {
+                    LensChip(text: "Re-enroll on", tone: .info)
+                        .padding(6)
                 }
             }
             .frame(height: 170)
             .clipped()
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(MconnectButtonStyle.primaryColor, lineWidth: selecting && picked ? 3 : 0)
+            )
             Text(pose.isRequired ? pose.title : "\(pose.title) · Optional")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Color.appPrimaryText)
             Text(shot == nil ? "No photo" : (shot!.inLens ? "In Lens" : "Waiting for Lens"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(shot == nil ? Color.appTertiaryText : (shot!.inLens ? Color(hex: 0x16A34A) : Color(hex: 0xB45309)))
-            Button(shot == nil ? "Capture" : "Retake") { retakePose = pose }
-                .buttonStyle(.mconnect(.secondary, compact: true))
-                .disabled(busy != nil || !loaded)
-            if let shot {
-                Button(busy == shot.captureId ? "Deleting…" : "Delete") {
-                    confirmDelete = DeleteTarget(captureId: shot.captureId, pose: pose)
+            if selecting {
+                Button(picked ? "Selected" : "Select") { togglePick(pose) }
+                    .buttonStyle(.mconnect(picked ? .primary : .secondary, compact: true))
+            } else {
+                Button(shot == nil ? "Capture" : "Retake") { retakePose = pose }
+                    .buttonStyle(.mconnect(.secondary, compact: true))
+                    .disabled(busy != nil || !loaded)
+                if let shot {
+                    Button(busy == shot.captureId ? "Deleting…" : "Delete") {
+                        confirmDelete = DeleteTarget(captureId: shot.captureId, pose: pose)
+                    }
+                    .buttonStyle(.mconnect(.danger, compact: true))
+                    .disabled(busy != nil)
                 }
-                .buttonStyle(.mconnect(.danger, compact: true))
-                .disabled(busy != nil)
             }
         }
         .padding(10)
         .background(Color.appSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture { if selecting { togglePick(pose) } }
+        .accessibilityAddTraits(selecting && picked ? .isSelected : [])
+    }
+
+    private func togglePick(_ pose: LensPose) {
+        if pickedPoses.contains(pose.rawValue) { pickedPoses.remove(pose.rawValue) } else { pickedPoses.insert(pose.rawValue) }
+    }
+
+    @ViewBuilder
+    private var reenrollBanners: some View {
+        if featureOn, let grant {
+            LensNoticeBanner(
+                tone: .info,
+                systemImage: "arrow.triangle.2.circlepath.camera",
+                title: "Re-enroll on",
+                lines: [
+                    grant.summary,
+                    grant.grantedByName.map { "Enabled by \($0)" + (grant.grantedAt.map { " · \(LensTime.relative($0))" } ?? "") },
+                    grant.note.flatMap { $0.isEmpty ? nil : "Note: \($0)" }
+                ].compactMap { $0 }
+            ) {
+                Button(busy == "revoke" ? "Turning off…" : "Turn off re-enroll") {
+                    Task { await revokeGrant() }
+                }
+                .buttonStyle(.mconnect(.dangerOutline, compact: true))
+                .disabled(busy != nil)
+            }
+        }
+        if featureOn, let request, request.isPending {
+            LensNoticeBanner(
+                tone: .warning,
+                systemImage: "hourglass",
+                title: "Re-enroll requested",
+                lines: [
+                    request.summary + (request.requestedAt.map { " · \(LensTime.relative($0))" } ?? ""),
+                    request.reason.flatMap { $0.isEmpty ? nil : "Reason: \($0)" },
+                    "Enable re-enroll below, or decide it in Requests."
+                ].compactMap { $0 }
+            )
+        }
+    }
+
+    private var selectActions: some View {
+        VStack(spacing: 10) {
+            Button {
+                Task { await enableGrant(all: false) }
+            } label: {
+                MconnectButtonLabel(
+                    busy == "grant" ? "Enabling…" : "Enable re-enroll for selected (\(pickedPoses.count))",
+                    isLoading: busy == "grant"
+                )
+            }
+            .buttonStyle(.mconnect(.primary))
+            .disabled(pickedPoses.isEmpty || busy != nil)
+            Button(busy == "grantAll" ? "Enabling…" : "Enable re-enroll for all photos") {
+                Task { await enableGrant(all: true) }
+            }
+            .buttonStyle(.mconnect(.secondary))
+            .disabled(busy != nil)
+            if grant != nil {
+                Button(busy == "revoke" ? "Turning off…" : "Turn off re-enroll") {
+                    Task { await revokeGrant() }
+                }
+                .buttonStyle(.mconnect(.dangerOutline))
+                .disabled(busy != nil)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.bar)
+    }
+
+    private func enableGrant(all: Bool) async {
+        guard busy == nil, let token = authStore.currentSession?.token else { return }
+        let poses = LensSelfEnrollRules.orderedPoses(Array(pickedPoses))
+        guard all || !poses.isEmpty else { return }
+        busy = all ? "grantAll" : "grant"
+        do {
+            let result = try await LensEnrollmentAPIService.grant(
+                token: token, items: [LensGrantItem(staffId: staff.staffId, all: all, poses: all ? [] : poses)]
+            )
+            if let skip = result.skipped?.first {
+                Floater.shared.warning(skip.reason == "NO_EMPLOYEE_CODE"
+                    ? "\(staff.displayName) has no employee code, so re-enroll can't be enabled."
+                    : "Re-enroll couldn't be enabled for \(staff.displayName) (\(skip.reason ?? "skipped")).")
+            } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                Floater.shared.success(all
+                    ? "Re-enroll enabled: \(staff.displayName) retakes all photos."
+                    : "Re-enroll enabled: \(LensSelfEnrollRules.posesSummary(all: false, poses: poses)).")
+                selecting = false
+                pickedPoses = []
+            }
+            onChanged()
+        } catch is CancellationError {
+            busy = nil
+            return
+        } catch {
+            Floater.shared.warning(error.localizedDescription)
+        }
+        busy = nil
+        await load()
+    }
+
+    private func revokeGrant() async {
+        guard busy == nil, let token = authStore.currentSession?.token else { return }
+        busy = "revoke"
+        do {
+            _ = try await LensEnrollmentAPIService.revoke(token: token, staffIds: [staff.staffId])
+            Floater.shared.success("Re-enroll turned off for \(staff.displayName).")
+            selecting = false
+            pickedPoses = []
+            onChanged()
+        } catch is CancellationError {
+            busy = nil
+            return
+        } catch {
+            Floater.shared.warning(error.localizedDescription)
+        }
+        busy = nil
+        await load()
     }
 
     private var actions: some View {
@@ -853,6 +1207,8 @@ struct LensCapturesView: View {
             let page = try await LensEnrollmentAPIService.captures(token: token, staffId: staff.staffId)
             captures = page.captures ?? []
             enrollment = page.enrollment
+            grant = page.reenroll
+            request = page.reenrollRequest
             loaded = true
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
