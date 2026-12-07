@@ -145,6 +145,9 @@ struct FrontDeskQRScannerView: View {
                     locksOutcome: outcomeInitial != nil,
                     aiSuggestion: counselling?.aiSuggestion
                 ) {
+                    // Home / the Site Visits list behind the scanner reload
+                    // this visit with a skeleton instead of its old status.
+                    SiteVisitRefreshSignal.post([outcomeSiteVisitID])
                     showSiteVisitOutcome = false
                 }
                 .appLibraryNativeSheet([.large])

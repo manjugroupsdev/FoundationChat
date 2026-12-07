@@ -325,6 +325,11 @@ struct TripNavigationView: View {
             .scrollIndicators(.hidden)
         }
         .background(Color.appScreenBackground.ignoresSafeArea())
+        .overlay {
+            if isSavingSiteVisitOutcome {
+                savingOutcomeOverlay
+            }
+        }
         .navigationTitle("Trip Details")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -652,6 +657,39 @@ struct TripNavigationView: View {
     }
 
     @State private var visitCompletedSuccessfully = false
+    /// True while the visit completes right after an SV outcome was saved.
+    @State private var isSavingSiteVisitOutcome = false
+
+    /// Full-screen "Saving outcome…" while an SV outcome's visit completes, so
+    /// the screen never looks stuck between the sheet closing and going back.
+    /// Blocks taps meanwhile.
+    private var savingOutcomeOverlay: some View {
+        ZStack {
+            Color.appScreenBackground.opacity(0.7)
+                .ignoresSafeArea()
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(Color(hex: 0x0B61CA))
+                Text("Saving outcome…")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("Please wait")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 32)
+            .padding(.vertical, 24)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(Color.appElevatedSurface)
+                    .shadow(color: .black.opacity(0.12), radius: 12, x: 0, y: 4)
+            )
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Saving outcome, please wait")
+    }
 
     // MARK: - Map
 
@@ -2381,9 +2419,21 @@ struct TripNavigationView: View {
         await completeVisitUsingCorrectFlow(visitId: id)
     }
 
+    @MainActor
     private func completeVisitAfterSiteVisitOutcome() async {
         guard let id = resolvedVisitId else { return }
+        let wasCompleted = visitCompletedSuccessfully
+        isSavingSiteVisitOutcome = true
         await completeVisitUsingCorrectFlow(visitId: id)
+        guard !wasCompleted, visitCompletedSuccessfully else {
+            // Failed, or waiting on the staff (photo proof, driver end proof):
+            // hand the screen back exactly as before.
+            isSavingSiteVisitOutcome = false
+            return
+        }
+        // Saved. The screen is closing; Home / the Site Visits list show a
+        // skeleton on this visit until their reload lands.
+        SiteVisitRefreshSignal.post([id, visitIdArg])
     }
 
     @MainActor

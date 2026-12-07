@@ -13,6 +13,9 @@ struct SiteVisitsListView: View {
     @State private var loadFailed = false
     @State private var errorMessage: String?
     @State private var hasLoadedOnce = false
+    // Visits whose outcome was just saved on the SV page: their row shows a
+    // skeleton until the reload lands, instead of the old status.
+    @State private var refreshingVisitIds: Set<String> = []
     @State private var selectedVisit: ConvexSiteVisit?
     @State private var bdoNamesByVisitId: [String: String] = [:]
     /// Client name/phone recovered from the visit detail.
@@ -160,6 +163,19 @@ struct SiteVisitsListView: View {
             }
             .appLibraryNativeSheet([.fraction(0.78), .large])
         }
+        // An outcome saved on the SV page closes it onto this list: show a
+        // skeleton on that row until the reload it starts lands, instead of
+        // the old status.
+        .onReceive(NotificationCenter.default.publisher(for: SiteVisitRefreshSignal.outcomeSaved)) { note in
+            guard hasLoadedOnce else { return }
+            refreshingVisitIds.formUnion(SiteVisitRefreshSignal.visitIds(in: note))
+            // Saved from this list's own SV page: its close already reloads
+            // the list. Saved anywhere else: reload here, so a row never
+            // stays a skeleton.
+            if selectedVisit == nil {
+                Task { await load() }
+            }
+        }
     }
 
     @ViewBuilder
@@ -194,21 +210,28 @@ struct SiteVisitsListView: View {
             ScrollView {
                 LazyVStack(spacing: 14) {
                     ForEach(filteredVisits) { visit in
-                        Button {
-                            selectedVisit = visit
-                        } label: {
-                            SiteVisitRow(
-                                // The visit's OWN assigned BDO, not the signed-in
-                                // viewer — the old session-user value made every row
-                                // read as the logged-in staffer. Em-dash when the
-                                // backend has no BDO on the row.
-                                visit: visit,
-                                resolvedBdoName: bdoNamesByVisitId[visit.id],
-                                resolvedClientName: clientNamesByVisitId[visit.id],
-                                resolvedClientPhone: clientPhonesByVisitId[visit.id]
-                            )
+                        Group {
+                            if refreshingVisitIds.contains(visit.id) {
+                                // Outcome just saved: reloading this row.
+                                SiteVisitSkeletonRow()
+                            } else {
+                                Button {
+                                    selectedVisit = visit
+                                } label: {
+                                    SiteVisitRow(
+                                        // The visit's OWN assigned BDO, not the signed-in
+                                        // viewer — the old session-user value made every row
+                                        // read as the logged-in staffer. Em-dash when the
+                                        // backend has no BDO on the row.
+                                        visit: visit,
+                                        resolvedBdoName: bdoNamesByVisitId[visit.id],
+                                        resolvedClientName: clientNamesByVisitId[visit.id],
+                                        resolvedClientPhone: clientPhonesByVisitId[visit.id]
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
                         .onAppear {
                             if visit.id == filteredVisits.last?.id {
                                 Task { await loadMore() }
@@ -315,6 +338,9 @@ struct SiteVisitsListView: View {
         let key = cacheKey(fromDate: fromDateText, toDate: toDateText)
         loadGeneration += 1
         let generation = loadGeneration
+        // Whatever this load returns (fresh rows, or the old ones on a
+        // failure), the rows waiting on a saved outcome show again.
+        defer { if generation == loadGeneration { refreshingVisitIds.removeAll() } }
         autoFillPages = 0
         serverTotal = nil
         if visits.isEmpty, let cached = LocalCache.get(key, as: [ConvexSiteVisit].self) {
@@ -1407,6 +1433,7 @@ struct SiteVisitOverviewSheet: View {
                 initialClientPhone: clientPhone,
                 aiSuggestion: counselling.aiSuggestion
             ) {
+                SiteVisitRefreshSignal.post([visit.id])
                 onChanged()
                 dismiss()
             }

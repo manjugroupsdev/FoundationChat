@@ -43,6 +43,9 @@ struct HomeView: View {
     @State private var unreadCount = 0
     @State private var isLoading = false
     @State private var isVisitsLoading = false
+    // Visits whose SV outcome was just saved: their card shows a skeleton
+    // until the reloaded list lands, instead of the old status.
+    @State private var refreshingVisitIds: Set<String> = []
     @State private var hasCompletedInitialLoad = false
     @State private var loadError: String?
     @State private var visitToOpen: GeoTrackTodayVisit?
@@ -183,6 +186,9 @@ struct HomeView: View {
             // dismissed form/sheet must not shorten this scroll viewport and
             // expose a blank layer above the tab bar.
             .ignoresSafeArea(.keyboard, edges: .bottom)
+            .onReceive(NotificationCenter.default.publisher(for: SiteVisitRefreshSignal.outcomeSaved)) { note in
+                reloadVisitsAfterOutcome(SiteVisitRefreshSignal.visitIds(in: note))
+            }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
@@ -709,14 +715,18 @@ struct HomeView: View {
             } else {
                 VStack(spacing: 10) {
                     ForEach(visibleVisits) { visit in
-                        HomeTripCard(
-                            title: visit.displayName,
-                            time: formatVisitTimeOrDate(visit),
-                            distance: visit.hasMappedLocation ? "Open route" : "Not mapped",
-                            state: tripState(for: visit),
-                            etaText: etaText(for: visit)
-                        ) {
-                            handleTripTap(visit)
+                        if isRefreshingAfterOutcome(visit) {
+                            HomeTripSkeletonCard()
+                        } else {
+                            HomeTripCard(
+                                title: visit.displayName,
+                                time: formatVisitTimeOrDate(visit),
+                                distance: visit.hasMappedLocation ? "Open route" : "Not mapped",
+                                state: tripState(for: visit),
+                                etaText: etaText(for: visit)
+                            ) {
+                                handleTripTap(visit)
+                            }
                         }
                     }
                 }
@@ -1678,6 +1688,27 @@ struct HomeView: View {
             && isManagementDashboardLoading
             && managementDashboard == nil
             && !hasCompletedInitialLoad
+    }
+
+    private func isRefreshingAfterOutcome(_ visit: GeoTrackTodayVisit) -> Bool {
+        guard !refreshingVisitIds.isEmpty else { return false }
+        if refreshingVisitIds.contains(visit.id) { return true }
+        if let fieldVisitId = visit.fieldVisitId, refreshingVisitIds.contains(fieldVisitId) { return true }
+        return false
+    }
+
+    /// An SV outcome was saved on the trip screen, the SV page or the QR
+    /// scanner. Home kept that card's old status on screen until its reload
+    /// finished, so the result seemed to arrive late. Show a skeleton on the
+    /// card and reload today's visits; the card returns once they land.
+    @MainActor
+    private func reloadVisitsAfterOutcome(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        refreshingVisitIds.formUnion(ids)
+        Task { @MainActor in
+            await loadTodayVisits()
+            refreshingVisitIds.subtract(ids)
+        }
     }
 
     @MainActor
