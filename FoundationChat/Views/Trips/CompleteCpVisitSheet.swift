@@ -80,6 +80,9 @@ struct CompleteCpVisitSheet: View {
 
     @State private var projects: [MarketingProject] = []
     @State private var salesStaff: [ConvexStaffListItem] = []
+    // GM / AVP IAM template rule for the booking General Manager picker (web
+    // parity), read when the booking staff step opens. nil = everyone, as before.
+    @State private var gmTemplateRule: BookingGmTemplateRule?
     @State private var selectedProject: MarketingProject?
     @State private var selectedIncharge: ConvexStaffListItem?
     @State private var selectedHod: ConvexStaffListItem?
@@ -814,6 +817,7 @@ struct CompleteCpVisitSheet: View {
             bookingPaymentFields
         case .staff:
             bookingStaffFields
+                .task { await loadGmTemplateRuleIfNeeded() }
         }
     }
 
@@ -1014,7 +1018,7 @@ struct CompleteCpVisitSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionLabel("Booking · Staff Details")
             BookingPickerTextField("AVP", text: $booking.avp, placeholder: "Select", icon: "person", options: staffPickerOptions(fallback: ["AVP A", "AVP B"]))
-            BookingPickerTextField("General Manager", text: $booking.generalManager, placeholder: "Select", icon: "person", options: staffPickerOptions(fallback: ["GM A", "GM B"]))
+            BookingPickerTextField("General Manager", text: $booking.generalManager, placeholder: "Select", icon: "person", options: gmStaffPickerOptions(fallback: ["GM A", "GM B"]))
             BookingPickerTextField("Senior Manager", text: $booking.seniorManager, placeholder: "Select", icon: "person", options: staffPickerOptions(fallback: ["SM A", "SM B"]))
             BookingPickerTextField("BDO", text: $booking.bdo, placeholder: "Select", icon: "person", options: staffPickerOptions(fallback: ["BDO A", "BDO B"]))
             BookingPickerTextField("Telecaller", text: $booking.telecaller, placeholder: "Select", icon: "phone", options: staffPickerOptions(fallback: ["Telecaller A", "Telecaller B"]))
@@ -1160,6 +1164,30 @@ struct CompleteCpVisitSheet: View {
     private func staffPickerOptions(fallback: [String]) -> [String] {
         let loaded = salesStaff.map(\.displayName).filter { !$0.isEmpty }
         return loaded.isEmpty ? fallback : loaded
+    }
+
+    /// General Manager: names of staff on the GM or AVP IAM template, by name
+    /// (web parity). Everyone, as before, until the rule and staff have loaded.
+    private func gmStaffPickerOptions(fallback: [String]) -> [String] {
+        guard let gmTemplateRule, !salesStaff.isEmpty else { return staffPickerOptions(fallback: fallback) }
+        let matcher = BookingSourceRules.GmTemplateMatcher(gmTemplateRule)
+        return salesStaff
+            .filter {
+                matcher.kind(iamTemplateId: $0.iamTemplateId, designation: $0.designation, department: $0.department) != nil
+            }
+            .map(\.displayName)
+            .filter { !$0.isEmpty }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// One small read the server caches. A failure leaves the rule nil, so
+    /// the GM picker keeps listing everyone; it is tried again next time the
+    /// staff step opens.
+    private func loadGmTemplateRuleIfNeeded() async {
+        guard gmTemplateRule == nil, let token = authStore.currentSession?.token else { return }
+        if let rule = try? await MarketingConvexAPIService.getBookingGmTemplateRule(token: token) {
+            gmTemplateRule = rule
+        }
     }
 
     private var ctaTitle: String {

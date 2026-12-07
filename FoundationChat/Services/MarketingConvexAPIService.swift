@@ -726,6 +726,17 @@ enum MarketingConvexAPIService {
         return wrapper.source
     }
 
+    /// GET /api/bookings/gm-template-rule — which staff are on the GM / AVP
+    /// IAM template (web `staff.bookingGmTemplateRule`). The server caches it.
+    static func getBookingGmTemplateRule(token: String) async throws -> BookingGmTemplateRule {
+        let data = try await get(path: "/api/bookings/gm-template-rule", token: token)
+        let wrapper = try await decode(BookingGmTemplateRuleResponse.self, from: data)
+        guard wrapper.success, let rule = wrapper.rule else {
+            throw MarketingAPIError.server(wrapper.error ?? "GM list failed")
+        }
+        return rule
+    }
+
     /// GET /api/bookings/client-source-options — the web's Client Source list
     /// (with the project's campaigns) and the campaign names.
     static func getBookingClientSourceOptions(

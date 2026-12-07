@@ -10,6 +10,31 @@ nonisolated struct BookingSourcePrefillEntry: Codable, Equatable, Sendable {
 /// Booking source auto-mapping (web parity): the Client Source list, the
 /// campaign check, "a manual edit always wins" and the original staff chain.
 /// Pure, so the helper harness can test it.
+/// GET /api/bookings/gm-template-rule (web `BookingGmTemplateRule` in
+/// lib/booking-original-staff.ts): which IAM templates are the booking GM
+/// ("gm", Sales & Marketing - 2) and AVP ("avp", Sales & Marketing - 1)
+/// templates, and which designation names resolve to them.
+nonisolated struct BookingGmTemplateRule: Decodable, Equatable, Sendable {
+    struct Template: Decodable, Equatable, Sendable {
+        let id: String?
+        let kind: String?
+    }
+
+    struct Department: Decodable, Equatable, Sendable {
+        let department: String?
+        let kind: String?
+    }
+
+    struct Designation: Decodable, Equatable, Sendable {
+        let name: String?
+        let kind: String?
+        let departments: [Department]?
+    }
+
+    let templates: [Template]?
+    let designations: [Designation]?
+}
+
 nonisolated enum BookingSourceRules {
     // Same order as the web's BOOKING_PREFILL_PRIORITY.
     static let leadPriority = 0
@@ -190,5 +215,51 @@ nonisolated enum BookingSourceRules {
             }
         }
         return defaults
+    }
+
+    // MARK: - General Manager picker by IAM template (web #2919)
+
+    static let gmTemplateKindGM = "gm"
+
+    /// Same normalisation as the web `normalizeIamLookupText`.
+    static func normalizeIamLookupText(_ value: String?) -> String {
+        (value ?? "").lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    /// Web `createBookingGmTemplateMatcher`: which booking GM template ("gm"
+    /// or "avp"), if any, a staff member effectively has. The template set on
+    /// the staff row wins; otherwise their designation's template (the one
+    /// for their department when the designation exists in several).
+    struct GmTemplateMatcher: Sendable {
+        private let kindByTemplateId: [String: String]
+        private let designationByName: [String: BookingGmTemplateRule.Designation]
+
+        init(_ rule: BookingGmTemplateRule) {
+            var kinds: [String: String] = [:]
+            for template in rule.templates ?? [] {
+                if let id = template.id, let kind = template.kind { kinds[id] = kind }
+            }
+            kindByTemplateId = kinds
+            var designations: [String: BookingGmTemplateRule.Designation] = [:]
+            for designation in rule.designations ?? [] {
+                if let name = designation.name, designations[name] == nil { designations[name] = designation }
+            }
+            designationByName = designations
+        }
+
+        func kind(iamTemplateId: String?, designation: String?, department: String?) -> String? {
+            if let iamTemplateId { return kindByTemplateId[iamTemplateId] }
+            guard let match = designationByName[BookingSourceRules.normalizeIamLookupText(designation)] else {
+                return nil
+            }
+            let department = BookingSourceRules.normalizeIamLookupText(department)
+            if !department.isEmpty,
+               let row = match.departments?.first(where: { $0.department == department }) {
+                return row.kind
+            }
+            return match.kind
+        }
     }
 }
