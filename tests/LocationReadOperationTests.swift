@@ -63,7 +63,9 @@ struct LocationReadOperationTests {
         precondition(valid() && valid(0, 80.2) && valid(12.9, 0))
         precondition(!valid(0, 0) && !valid(.nan) && !valid(91) && !valid(12, 181))
         precondition(!valid(accuracy: -1) && !valid(accuracy: .infinity))
-        precondition(!valid(age: 121) && !valid(age: -30))
+        // Same 30 s limit as Android: a 31 s or 2-minute-old fix is not "now".
+        precondition(valid(age: 30) && !valid(age: 31) && !valid(age: 120))
+        precondition(!valid(age: -30))
         print("LocationReadOperation: deadline, cancellation and fix validation cases passed")
     }
 }

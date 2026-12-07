@@ -52,11 +52,14 @@ final class LocationReadOperation<Value: Sendable> {
 }
 
 enum PunchLocationFix {
+    /// The oldest fix accepted as "where the phone is now" is 30 s old, the
+    /// same as Android (`PunchFixFreshness`). It was 120 s here, so an iPhone
+    /// could send a two-minute-old place where Android waits for a new fix.
     nonisolated static func isUsable(latitude: Double, longitude: Double, accuracy: Double,
                                      timestamp: Date, now: Date = Date()) -> Bool {
         let age = now.timeIntervalSince(timestamp)
         return latitude.isFinite && longitude.isFinite && accuracy.isFinite && accuracy >= 0
             && (-90...90).contains(latitude) && (-180...180).contains(longitude)
-            && !(latitude == 0 && longitude == 0) && age >= -5 && age <= 120
+            && !(latitude == 0 && longitude == 0) && age >= -5 && age <= 30
     }
 }
