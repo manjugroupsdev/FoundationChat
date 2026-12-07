@@ -398,14 +398,19 @@ struct PunchFlowView: View {
         let deviceId = GeoTrackBootstrapCoordinator.shared.deviceId
 
         Task {
+            let timing = AttendanceTiming(mode == .punchIn ? .punchIn : .punchOut, emit: IssueReporter.shared.attendanceTiming)
+            var timingOutcome = AttendanceTimingRecord.Outcome.failed
             defer {
+                timing.finish(timingOutcome)
                 isSubmitting = false
                 statusText = nil
             }
             // Encode the selfie once — reused for the online upload AND, on a network
             // failure, for the offline queue so the proof photo isn't lost either.
+            timing.begin(.photoPreparation)
             let jpegData = image.attendanceUploadJPEGData(maxEdge: 1280, quality: 0.68)
             do {
+                timing.begin(.attendanceCheck)
                 statusText = "Checking attendance..."
                 // Both reads at once (they used to run one after the other).
                 let today = Self.dateKeyFormatter.string(from: Date())
@@ -435,6 +440,7 @@ struct PunchFlowView: View {
                     break
                 }
 
+                timing.begin(.uploadWait)
                 statusText = "Uploading photo..."
                 guard let jpegData else {
                     throw HRConvexAPIError.server("Failed to encode selfie")
@@ -459,6 +465,7 @@ struct PunchFlowView: View {
                     )
                 }
 
+                timing.begin(.punchAPI)
                 statusText = mode == .punchIn ? "Clocking in..." : "Clocking out..."
 
                 let attendanceId: String?
@@ -487,17 +494,22 @@ struct PunchFlowView: View {
                     )
                 }
 
+                timing.begin(.confirmation)
                 LocalPunchState.record(isPunchIn: mode == .punchIn, token: token)
                 didQueueOffline = false
                 onComplete?()
                 completedAt = tapTime
                 showSuccessSheet = true
+                timingOutcome = .success
                 // The punch is confirmed: show it now. Starting/stopping tracking
                 // and refreshing the status used to hold the success screen; they
                 // run straight after and finish even if the screen is closed.
                 let punchedIn = mode == .punchIn
                 let occurredAt = Int64(tapTime.timeIntervalSince1970 * 1_000)
                 Task {
+                    let backgroundTiming = AttendanceTiming(.refresh, emit: IssueReporter.shared.attendanceTiming)
+                    backgroundTiming.begin(.tracking)
+                    defer { backgroundTiming.finish(.success) }
                     await GeoTrackBootstrapCoordinator.shared.sync(
                         reason: punchedIn ? "attendance-punch-in" : "attendance-punch-out",
                         force: true,
@@ -508,11 +520,14 @@ struct PunchFlowView: View {
                         lng: loc.coordinate.longitude,
                         attendanceOpen: punchedIn
                     )
+                    backgroundTiming.begin(.refresh)
                     await loadCurrentAttendanceStatus()
                 }
             } catch let already as PunchAlreadyRecorded {
+                timingOutcome = .alreadyRecorded
                 await showAlreadyRecorded(already.state)
             } catch let error where AttendanceAlreadyRecorded.from(error) != nil {
+                timingOutcome = .alreadyRecorded
                 // The server already has this punch (it answers HTTP 500
                 // "Uncaught Error: Already punched in..."). Never queue it.
                 await showAlreadyRecorded(AttendanceAlreadyRecorded.from(error) ?? .clockedIn)
@@ -535,6 +550,7 @@ struct PunchFlowView: View {
                     deviceId: deviceId
                 )
                 if queued {
+                    timingOutcome = .offline
                     LocalPunchState.record(isPunchIn: mode == .punchIn, token: token)
                     if mode == .punchOut {
                         // A clock-out saved on the phone ends tracking now, not
@@ -587,15 +603,22 @@ struct PunchFlowView: View {
     private func startSelfieUpload(_ image: UIImage) {
         guard let token = authStore.currentSession?.token else { return }
         selfieUpload = Task {
+            let timing = AttendanceTiming(.selfie, emit: IssueReporter.shared.attendanceTiming)
+            var outcome = AttendanceTimingRecord.Outcome.failed
+            defer { timing.finish(outcome) }
+            timing.begin(.photoPreparation)
             guard let data = image.attendanceUploadJPEGData(maxEdge: 1280, quality: 0.68) else {
                 throw HRConvexAPIError.server("Failed to encode selfie")
             }
-            return try await HRConvexAPIService.uploadPhoto(
+            timing.begin(.photoUpload)
+            let storageId = try await HRConvexAPIService.uploadPhoto(
                 token: token,
                 imageData: data,
                 fileName: "attendance-photo.jpg",
                 purpose: .attendancePhoto
             )
+            outcome = .success
+            return storageId
         }
     }
 
@@ -808,6 +831,8 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
     private var stopTask: Task<Void, Never>?
     private var isRequesting = false
     private var isStreaming = false
+    /// How long the screen waited for a location. Timing only; never read by the UI.
+    @ObservationIgnored private var locationTiming: AttendanceTiming?
 
     override init() {
         super.init()
@@ -819,6 +844,7 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
     /// stops when one is good (or after 8 s, with an explicit retry). `requestLocation()` at "best"
     /// accuracy waited for a single top-quality fix, often 10 s or more.
     func requestLocation(seed: CLLocation? = nil) {
+        if locationTiming == nil { locationTiming = AttendanceTiming(.location, emit: IssueReporter.shared.attendanceTiming) }
         errorMessage = nil
         isRequesting = true
         if let current = currentLocation,
@@ -830,8 +856,10 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
         let status = manager.authorizationStatus
         authorizationStatus = status
         if status == .notDetermined {
+            locationTiming?.begin(.permission)
             manager.requestWhenInUseAuthorization()
         } else if status == .authorizedWhenInUse || status == .authorizedAlways {
+            locationTiming?.begin(.gps)
             // The HR home-fence check may already have obtained this exact
             // foreground fix. Reuse it rather than gating the camera twice.
             if currentLocation == nil, let seed,
@@ -847,6 +875,8 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
                recent.horizontalAccuracy <= 100 {
                 currentLocation = recent
             }
+            // A usable location is already showing: the wait is over.
+            if currentLocation != nil { finishLocationTiming(.success) }
             if let current = currentLocation, current.horizontalAccuracy <= 25 {
                 stop()
                 return
@@ -854,16 +884,24 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
             startStreaming()
         } else {
             errorMessage = "Location permission required"
+            finishLocationTiming(.denied)
             stop()
         }
     }
 
     func stop() {
+        finishLocationTiming(.cancelled)
         isRequesting = false
         isStreaming = false
         stopTask?.cancel()
         stopTask = nil
         manager.stopUpdatingLocation()
+    }
+
+    /// Reports the location wait once; later calls do nothing until the next request.
+    private func finishLocationTiming(_ outcome: AttendanceTimingRecord.Outcome) {
+        locationTiming?.finish(outcome)
+        locationTiming = nil
     }
 
     private func startStreaming() {
@@ -876,6 +914,7 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
             guard !Task.isCancelled else { return }
             guard let self else { return }
             if currentLocation == nil { errorMessage = "Couldn't get your location. Tap Try Again." }
+            finishLocationTiming(.failed)
             stop()
         }
     }
@@ -894,6 +933,7 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
                 return
             }
             currentLocation = loc
+            finishLocationTiming(.success)
             if loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= 25 { stop() }
         }
     }
@@ -904,6 +944,7 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
             // Temporary locationUnknown can still recover within this attempt.
             guard (error as? CLError)?.code != .locationUnknown else { return }
             if currentLocation == nil { errorMessage = "Location unavailable. Check location access and try again." }
+            finishLocationTiming(.failed)
             stop()
         }
     }
@@ -913,9 +954,11 @@ final class PunchLocationManager: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in
             authorizationStatus = status
             if status == .authorizedWhenInUse || status == .authorizedAlways {
+                locationTiming?.begin(.gps)
                 startStreaming()
             } else if status == .denied || status == .restricted {
                 errorMessage = "Location permission required"
+                finishLocationTiming(.denied)
                 stop()
             }
         }

@@ -120,6 +120,21 @@ nonisolated final class IssueReporter: NSObject, MXMetricManagerSubscriber, @unc
         }
     }
 
+    func attendanceTiming(_ record: AttendanceTimingRecord) {
+        let healthy = record.outcome == .success && record.durationMs < 3_000
+        let stages = record.stages.mapValues { min(300_000, max(0, $0)) }
+        // The typed record has no free-text fields. Reuse the serial bounded
+        // queue; never wait for telemetry on the attendance request path.
+        submit { [self] in
+            let report = Self.event("mobile_attendance_timing", properties: [
+                "flow": record.flow.rawValue, "outcome": record.outcome.rawValue,
+                "duration_ms": min(300_000, max(0, record.durationMs)), "stages_ms": stages,
+                "sample_rate": healthy ? 0.05 : 1.0,
+            ], signature: "attendance \(record.flow.rawValue) \(record.outcome.rawValue)")
+            add(report, timing: true, healthy: healthy)
+        }
+    }
+
     func onNotice(_ text: String, kind: Floater.Kind, file: String) {
         guard kind == .error else { return }
         let screen = Self.screenName(fromFile: file)
