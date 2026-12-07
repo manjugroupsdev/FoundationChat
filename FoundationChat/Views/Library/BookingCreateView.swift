@@ -57,6 +57,9 @@ struct BookingCreateView: View {
     @State private var loanBanks: [LoanBank] = []
     @State private var unitsProjectId: String?
     @State private var staff: [ConvexStaffListItem] = []
+    // GM / AVP IAM template rule for the General Manager picker and the GM
+    // auto-fill (web parity). nil = not loaded: the old behaviour is kept.
+    @State private var gmTemplateRule: BookingGmTemplateRule?
     @State private var showProjectPicker = false
     @State private var showUnitPicker = false
     @State private var showLeadPicker = false
@@ -304,7 +307,7 @@ struct BookingCreateView: View {
             NativeSearchableSelectionSheet(
                 title: "Select \(field.title)",
                 prompt: "Search staff",
-                items: staff,
+                items: staffPickerItems(for: field),
                 selectedId: staffSelection(for: field),
                 searchText: { item in
                     [item.displayName, item.designation, item.role, item.employeeId, item.phone].compactMap(\.self).joined(separator: " ")
@@ -2505,7 +2508,13 @@ struct BookingCreateView: View {
     @MainActor
     private func loadStaff() async {
         guard let token = authStore.currentSession?.token else { return }
+        // The GM template rule loads alongside the staff list (one small read
+        // the server caches), so the GM picker and GM auto-fill are ready
+        // together with the staff.
+        let needsGmRule = gmTemplateRule == nil
+        async let loadedGmRule = Self.fetchGmTemplateRule(token: token, needed: needsGmRule)
         staff = ((try? await HRConvexAPIService.listAllStaff(token: token)) ?? []).filter(\.isActive)
+        if let rule = await loadedGmRule { gmTemplateRule = rule }
         applyOriginalStaffDefaults(seedStaffId: selectedLead?.assignedToStaffId)
         // The reporting-chain fill needs the staff list (web parity).
         if let activeVisitSource, !isMappedInternalExchange {
@@ -2524,11 +2533,54 @@ struct BookingCreateView: View {
     @MainActor
     private func loadStaffThenShowPicker(_ field: DirectBookingStaffField) async {
         await loadStaffIfNeeded()
-        guard !staff.isEmpty else {
+        // The GM template rule failed with the staff list: try it once more.
+        if field == .generalManager, gmTemplateRule == nil, !staff.isEmpty,
+           let token = authStore.currentSession?.token {
+            gmTemplateRule = await Self.fetchGmTemplateRule(token: token, needed: true)
+        }
+        guard !staffPickerItems(for: field).isEmpty else {
             errorMessage = "No active staff available"
             return
         }
         activeStaffPicker = field
+    }
+
+    /// The GM template rule, or nil when it could not be loaded (offline, or a
+    /// server without the route yet). The GM picker then lists every active
+    /// staff member and the GM is auto-filled by designation, as before.
+    private nonisolated static func fetchGmTemplateRule(token: String, needed: Bool) async -> BookingGmTemplateRule? {
+        guard needed else { return nil }
+        return try? await MarketingConvexAPIService.getBookingGmTemplateRule(token: token)
+    }
+
+    /// General Manager: only staff on the GM or AVP IAM template, by name (web
+    /// parity). Every other picker, or no rule, lists all active staff as before.
+    private func staffPickerItems(for field: DirectBookingStaffField) -> [ConvexStaffListItem] {
+        guard field == .generalManager, let gmTemplateRule else { return staff }
+        let matcher = BookingSourceRules.GmTemplateMatcher(gmTemplateRule)
+        return staff
+            .filter {
+                matcher.kind(iamTemplateId: $0.iamTemplateId, designation: $0.designation, department: $0.department) != nil
+            }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+
+    /// Original-staff chain match. With the GM template rule the chain's GM is
+    /// the first person on the GM template (AVP-template staff are offered in
+    /// the GM picker but never auto-filled as GM); without it, the designation.
+    private func matchesOriginalStaffChainRole(
+        _ member: ConvexStaffListItem,
+        _ field: DirectBookingStaffField,
+        gmMatcher: BookingSourceRules.GmTemplateMatcher?
+    ) -> Bool {
+        if field == .generalManager, let gmMatcher {
+            return gmMatcher.kind(
+                iamTemplateId: member.iamTemplateId,
+                designation: member.designation,
+                department: member.department
+            ) == BookingSourceRules.gmTemplateKindGM
+        }
+        return member.matchesOriginalBookingRole(field)
     }
 
     @MainActor
@@ -3364,6 +3416,7 @@ struct BookingCreateView: View {
     private func applyOriginalStaffDefaults(seedStaffId: String?) {
         guard !staff.isEmpty, let seedStaffId = seedStaffId?.directBookingNilIfBlank else { return }
         let staffById = Dictionary(staff.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let gmMatcher = gmTemplateRule.map(BookingSourceRules.GmTemplateMatcher.init)
         var cursor: String? = seedStaffId
         var seen = Set<String>()
         var depth = 0
@@ -3374,7 +3427,7 @@ struct BookingCreateView: View {
             // Each fill is recorded as automatic, so a later visit/source
             // lookup may replace it (a hand pick is never replaced).
             for field in [DirectBookingStaffField.telecaller, .bdo, .seniorManager, .generalManager, .avp]
-            where staffSelection(for: field).isEmpty && member.matchesOriginalBookingRole(field) {
+            where staffSelection(for: field).isEmpty && matchesOriginalStaffChainRole(member, field, gmMatcher: gmMatcher) {
                 setStaffSelection(member.id, for: field)
                 if let role = field.bookingSourceStaffRole {
                     booking.sourcePrefill[role.rawValue] = BookingSourcePrefillEntry(
@@ -3639,11 +3692,13 @@ struct BookingCreateView: View {
             .telecaller: original.telecaller
         ] as [BookingSourceRules.StaffRole: String?]).compactMapValues { $0 }
         let staffById = Dictionary(staff.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let gmMatcher = gmTemplateRule.map(BookingSourceRules.GmTemplateMatcher.init)
         let defaults = BookingSourceRules.resolveOriginalStaffDefaults(
             staff: staff.map { BookingSourceRules.StaffNode(id: $0.id, reportingTo: $0.reportingTo) },
             seeds: seeds,
             matches: { id, role in
-                staffById[id]?.matchesOriginalBookingRole(role.bookingStaffField) == true
+                guard let member = staffById[id] else { return false }
+                return matchesOriginalStaffChainRole(member, role.bookingStaffField, gmMatcher: gmMatcher)
             }
         )
         var prefill = booking.sourcePrefill

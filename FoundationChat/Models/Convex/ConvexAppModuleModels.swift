@@ -787,6 +787,14 @@ struct BookingVisitSource: Decodable, Equatable, Sendable {
     }
 }
 
+/// GET /api/bookings/gm-template-rule: the GM / AVP IAM template rule
+/// for the booking General Manager picker.
+struct BookingGmTemplateRuleResponse: Decodable, Sendable {
+    let success: Bool
+    let rule: BookingGmTemplateRule?
+    let error: String?
+}
+
 /// GET /api/bookings/client-source-options: the web's Client Source list
 /// and the campaigns (for the Platform / Secondary field).
 struct BookingClientSourceOptions: Decodable, Sendable {

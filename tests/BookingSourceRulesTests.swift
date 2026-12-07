@@ -104,6 +104,35 @@ struct BookingSourceRulesTests {
         precondition(notTelecaller[.telecaller] == nil && notTelecaller[.bdo] == "bdo1")
         precondition(BookingSourceRules.resolveOriginalStaffDefaults(staff: [], seeds: [.telecaller: "tc1", .avp: "a"], matches: matches) == [.avp: "a"])
 
+        // General Manager picker by IAM template (web #2919): the server's
+        // rule decodes, then the staff row's template wins, else the
+        // designation's (per department when the name exists in several).
+        let ruleJSON = """
+        {"templates":[{"id":"t-gm","kind":"gm"},{"id":"t-avp","kind":"avp"}],
+         "designations":[{"name":"avp","kind":"avp","departments":[]},
+                         {"name":"general manager","kind":"gm","departments":[]},
+                         {"name":"manager","kind":null,"departments":[
+                            {"department":"sales & marketing","kind":"gm"},
+                            {"department":"finance","kind":null}]}]}
+        """
+        guard let gmRule = try? JSONDecoder().decode(BookingGmTemplateRule.self, from: Data(ruleJSON.utf8)) else {
+            preconditionFailure("GM template rule did not decode")
+        }
+        let gm = BookingSourceRules.GmTemplateMatcher(gmRule)
+        precondition(gm.kind(iamTemplateId: "t-gm", designation: "Anything", department: nil) == "gm")
+        precondition(gm.kind(iamTemplateId: "t-avp", designation: "Anything", department: nil) == "avp")
+        precondition(gm.kind(iamTemplateId: "t-other", designation: "General Manager", department: nil) == nil)
+        precondition(gm.kind(iamTemplateId: nil, designation: "  general   MANAGER ", department: nil) == "gm")
+        precondition(gm.kind(iamTemplateId: nil, designation: "AVP", department: "Sales & Marketing") == "avp")
+        precondition(gm.kind(iamTemplateId: nil, designation: "Manager", department: "Sales  &  Marketing") == "gm")
+        precondition(gm.kind(iamTemplateId: nil, designation: "Manager", department: "Finance") == nil)
+        precondition(gm.kind(iamTemplateId: nil, designation: "Manager", department: nil) == nil)
+        precondition(gm.kind(iamTemplateId: nil, designation: "Telecaller", department: nil) == nil)
+        // An empty or partial rule never crashes and matches nobody.
+        let empty = BookingSourceRules.GmTemplateMatcher(BookingGmTemplateRule(templates: nil, designations: nil))
+        precondition(empty.kind(iamTemplateId: nil, designation: "General Manager", department: nil) == nil)
+        precondition(BookingSourceRules.gmTemplateKindGM == "gm")
+
         print("BookingSourceRulesTests passed")
     }
 }
