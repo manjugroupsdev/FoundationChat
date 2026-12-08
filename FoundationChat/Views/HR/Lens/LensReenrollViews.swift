@@ -280,6 +280,10 @@ struct LensReenrollRequestsView: View {
     @State private var errorMessage: String?
     @State private var busyId: String?
     @State private var rejectTarget: LensRequestQueueItem?
+    /// Saved Lens photos per staff id, loaded lazily once per staff (approver preview).
+    @State private var photosByStaff: [String: [LensCapture]] = [:]
+    @State private var photosRequested: Set<String> = []
+    @State private var zoomPhoto: LensZoomPhoto?
 
     var body: some View {
         List {
@@ -338,6 +342,9 @@ struct LensReenrollRequestsView: View {
         .refreshable { await reload() }
         .task(id: showAll) { await reload() }
         .floaterAlert($errorMessage)
+        .fullScreenCover(item: $zoomPhoto) { photo in
+            LensPhotoZoomView(photo: photo)
+        }
         .sheet(item: $rejectTarget) { item in
             LensRejectRequestSheet(item: item) { note in
                 await decide(item, approve: false, note: note)
@@ -373,6 +380,8 @@ struct LensReenrollRequestsView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(Color.appSecondaryText)
                 }
+                photoStrip(item)
+                    .padding(.vertical, 2)
                 if let at = item.requestedAt {
                     Text("Requested \(LensTime.relative(at))")
                         .font(.system(size: 11))
@@ -394,6 +403,99 @@ struct LensReenrollRequestsView: View {
             }
         }
         .padding(.vertical, 6)
+    }
+
+    /// The person's saved Lens photos, guided pose order. Asked-for photos get
+    /// a warning-colour border; the others are dimmed on a selected-poses request.
+    @ViewBuilder
+    private func photoStrip(_ item: LensRequestQueueItem) -> some View {
+        if let staffId = item.staffId, !staffId.isEmpty {
+            Group {
+                if let captures = photosByStaff[staffId] {
+                    let strip = LensSelfEnrollRules.requestStrip(
+                        capturePoses: captures.map(\.pose), requestAll: item.all ?? false, requestPoses: item.poses ?? []
+                    )
+                    if strip.isEmpty {
+                        Text("No saved photos")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.appTertiaryText)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(strip, id: \.pose) { entry in
+                                    thumbnail(entry, capture: captures[entry.captureIndex], name: item.displayName)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                } else if photosRequested.contains(staffId) {
+                    // Loading (or failed quietly): a light placeholder row.
+                    HStack(spacing: 8) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.adaptiveTint(0xEEF2F8))
+                                .frame(width: 52, height: 66)
+                        }
+                    }
+                    .accessibilityHidden(true)
+                }
+            }
+            .task(id: staffId) { await loadPhotos(staffId) }
+        }
+    }
+
+    private func thumbnail(_ entry: LensRequestStripItem, capture: LensCapture, name: String) -> some View {
+        let title = LensSelfEnrollRules.poseTitle(entry.pose)
+        let url = capture.url.flatMap(URL.init(string:))
+        return Button {
+            if let url { zoomPhoto = LensZoomPhoto(url: url, title: "\(name) · \(title)") }
+        } label: {
+            VStack(spacing: 3) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.appFieldBackground)
+                    if let url {
+                        AsyncImage(url: url) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            ProgressView().controlSize(.mini)
+                        }
+                    } else {
+                        Image(systemName: "person.crop.square").foregroundStyle(Color.appTertiaryText)
+                    }
+                }
+                .frame(width: 52, height: 66)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(LensTone.warning.foreground, lineWidth: entry.highlighted ? 2.5 : 0)
+                )
+                Text(title)
+                    .font(.system(size: 10, weight: entry.highlighted ? .semibold : .regular))
+                    .foregroundStyle(entry.highlighted ? LensTone.warning.foreground : Color.appSecondaryText)
+                    .lineLimit(1)
+                    .frame(width: 60)
+            }
+            .opacity(entry.dimmed ? LensSelfEnrollRules.stripDimOpacity : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(url == nil)
+        .accessibilityLabel("\(title) photo" + (entry.highlighted ? ", asked to redo" : ""))
+    }
+
+    /// Once per staff id; failures stay quiet (the row just shows no photos).
+    private func loadPhotos(_ staffId: String) async {
+        guard !photosRequested.contains(staffId), let token = authStore.currentSession?.token else { return }
+        photosRequested.insert(staffId)
+        do {
+            let page = try await LensEnrollmentAPIService.captures(token: token, staffId: staffId)
+            photosByStaff[staffId] = page.captures ?? []
+        } catch {
+            // Silent. Allow another try when the row reappears after a cancel.
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                photosRequested.remove(staffId)
+            }
+        }
     }
 
     private var skeletonRow: some View {
@@ -474,6 +576,53 @@ struct LensReenrollRequestsView: View {
             Floater.shared.warning(error.localizedDescription)
         }
         await reload()
+    }
+}
+
+struct LensZoomPhoto: Identifiable {
+    let url: URL
+    let title: String
+    var id: String { url.absoluteString }
+}
+
+/// One saved photo, large. Tap anywhere or Close to dismiss.
+private struct LensPhotoZoomView: View {
+    let photo: LensZoomPhoto
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            AsyncImage(url: photo.url) { image in
+                image.resizable().scaledToFit()
+            } placeholder: {
+                ProgressView().tint(.white)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.vertical, 56)
+            VStack {
+                HStack {
+                    Text(photo.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial.opacity(0.6), in: Circle())
+                    }
+                    .accessibilityLabel("Close")
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                Spacer()
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { dismiss() }
     }
 }
 

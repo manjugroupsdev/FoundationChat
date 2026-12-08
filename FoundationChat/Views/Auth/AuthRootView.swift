@@ -161,6 +161,10 @@ struct AuthRootView: View {
                 AdminFleetPortalView()
             } else {
                 MainTabView()
+                    // Full-screen Lens face-enrollment gate: unavoidable while
+                    // /api/lens/me has a task (after sign-in, GeoTrack consent
+                    // and the mandatory update; never offline-unconfirmed).
+                    .overlay { LensEnrollGate() }
             }
         }
     }

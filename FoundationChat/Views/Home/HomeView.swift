@@ -288,6 +288,11 @@ struct HomeView: View {
                 }
             }
             .task(id: shouldRefreshHome) {
+                // Lens /me (drives the full-screen enrollment gate) on Home appear.
+                guard shouldRefreshHome else { return }
+                await LensMeStore.shared.refresh(authStore)
+            }
+            .task(id: shouldRefreshHome) {
                 guard shouldRefreshHome else { return }
                 await reload()
                 guard !Task.isCancelled else { return }
@@ -632,8 +637,6 @@ struct HomeView: View {
 
     private var contentArea: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Pinned Lens face-enrollment task (hidden until /api/lens/me is deployed and set).
-            LensEnrollTaskCard(isActive: shouldRefreshHome)
             if canViewManagementDashboard {
                 managementDashboardSection
                     .padding(.top, 18)

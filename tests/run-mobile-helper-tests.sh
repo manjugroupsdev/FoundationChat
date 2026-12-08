@@ -59,4 +59,5 @@ run BookingSourceRulesTests FoundationChat/Utilities/BookingSourceRules.swift
 run SvAnalysisRulesTests FoundationChat/Utilities/SvAnalysisRules.swift
 run DictationTranscriptTests FoundationChat/Services/VisitAudio/DictationTranscript.swift
 run LensSelfEnrollRulesTests FoundationChat/Services/LensSelfEnrollRules.swift
+run LensFaceChoiceTests FoundationChat/Services/LensFaceChoice.swift FoundationChat/Services/LensUploadOutcome.swift
 echo "All $RUNS standalone mobile helper harnesses passed. Not a native archive or iPhone UI test."

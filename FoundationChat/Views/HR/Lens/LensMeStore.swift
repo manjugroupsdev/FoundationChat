@@ -1,8 +1,9 @@
 import Foundation
+import Network
 import Observation
 
-/// GET /api/lens/me for the signed-in staff member: drives the pinned Home
-/// task, "My face enrollment" and whether the new Lens UI shows at all.
+/// GET /api/lens/me for the signed-in staff member: drives the full-screen
+/// enrollment gate, "My face enrollment" and whether the new Lens UI shows at all.
 ///
 /// The route is new. Until the backend is deployed it answers 404: then
 /// `supported` stays false and every new piece of UI stays hidden, quietly
@@ -21,18 +22,61 @@ final class LensMeStore {
     private(set) var isLoading = false
     /// Set when the last read failed for a reason other than "not deployed".
     private(set) var lastError: String?
+    /// A /me read failed this launch before any success (offline / server error).
+    private(set) var readFailedThisLaunch = false
+    /// Network path is usable (NWPathMonitor). False until the first update.
+    private(set) var online = false
 
     @ObservationIgnored private var ownerStaffId: String?
     @ObservationIgnored private var lastSuccess: Date?
     @ObservationIgnored private var inFlight: Task<Void, Never>?
     private let defaults: UserDefaults
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let usable = path.status == .satisfied
+            Task { @MainActor in
+                guard let self, self.online != usable else { return }
+                self.online = usable
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "com.manju.lens.me.path", qos: .utility))
     }
 
-    var showsHomeTask: Bool { LensSelfEnrollRules.isHomeCardVisible(supported: supported, task: task) }
-    var homeTaskTitle: String? { LensSelfEnrollRules.homeCardTitle(supported: supported, task: task) }
+    /// The full-screen enrollment gate must cover the app now (LensSelfEnrollRules.gateRequired).
+    var gateRequired: Bool {
+        LensSelfEnrollRules.gateRequired(
+            supported: supported,
+            task: task,
+            confirmedThisLaunch: me != nil,
+            online: online,
+            readFailedThisLaunch: readFailedThisLaunch
+        )
+    }
+
+    var gateAction: LensGateAction {
+        LensSelfEnrollRules.gateAction(task: task, grant: me?.reenroll?.facts, loaded: me != nil)
+    }
+
+    /// The signed-in staff member as the shared capture flow expects.
+    func selfStaff(_ authStore: AuthStore) -> LensStaff {
+        let user = authStore.currentSession?.user
+        let captures = me?.captures ?? []
+        return LensStaff(
+            staffId: me?.staffId ?? Self.staffKey(authStore) ?? "",
+            employeeCode: me?.employeeCode ?? user?.employeeId,
+            name: me?.name ?? user?.name,
+            department: user?.department,
+            designation: user?.designation,
+            photoUrl: user?.photo,
+            enrollment: me?.enrollment,
+            savedPhotos: captures.count,
+            pendingPhotos: captures.filter { !$0.inLens }.count
+        )
+    }
+
 
     static func staffKey(_ authStore: AuthStore) -> String? {
         let user = authStore.currentSession?.user
@@ -50,6 +94,7 @@ final class LensMeStore {
         me = nil
         lastSuccess = nil
         lastError = nil
+        readFailedThisLaunch = false
         if let staffId {
             supported = defaults.bool(forKey: LensSelfEnrollRules.supportedCacheKey(staffId: staffId))
             task = supported ? LensSelfEnrollRules.task(defaults.string(forKey: LensSelfEnrollRules.taskCacheKey(staffId: staffId))) : nil
@@ -88,6 +133,7 @@ final class LensMeStore {
             task = value.normalizedTask
             lastSuccess = Date()
             lastError = nil
+            readFailedThisLaunch = false
             defaults.set(true, forKey: LensSelfEnrollRules.supportedCacheKey(staffId: staffId))
             defaults.set(task, forKey: LensSelfEnrollRules.taskCacheKey(staffId: staffId))
         } catch let error as LensEnrollError where error.status == 404 {
@@ -105,6 +151,7 @@ final class LensMeStore {
             // Offline / busy: keep the cached state; the screens decide whether to say so.
             guard ownerStaffId == staffId else { return }
             lastError = error.localizedDescription
+            if me == nil { readFailedThisLaunch = true }
         }
     }
 }

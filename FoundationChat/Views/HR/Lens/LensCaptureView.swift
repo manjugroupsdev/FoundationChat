@@ -360,8 +360,9 @@ private struct LensPoseRing: View {
             turn = a <= 5 ? 1 : max(0, 1 - (a - 5) / 20)
         } else {
             let toward = pose.side < 0 ? -yaw : yaw
-            let lo: Double = pose.idealYaw > 30 ? 45 : 15
-            let hi: Double = pose.idealYaw > 30 ? 50 : 30
+            let side = LensSideEase.shared.window
+            let lo: Double = pose.idealYaw > 30 ? side.min : LensSelfEnrollRules.slightWindowMinYaw
+            let hi: Double = pose.idealYaw > 30 ? side.max : LensSelfEnrollRules.slightWindowMaxYaw
             if toward <= 0 { turn = 0 }
             else if toward < lo { turn = toward / lo }
             else if toward <= hi { turn = 1 }

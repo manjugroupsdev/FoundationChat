@@ -193,6 +193,8 @@ nonisolated struct LensFailedPhoto: Decodable, Sendable, Identifiable, Equatable
     let pose: String?
     let code: String?
     let message: String?
+    /// Lens's own reason (new servers only), shown as "(Lens: <reason>)".
+    var reason: String? = nil
 
     var id: String { (pose ?? "") + (code ?? "") + (message ?? "") }
 }
@@ -540,6 +542,10 @@ nonisolated enum LensMessages {
 
     /// Per-photo reason → sentence (server message preferred).
     static func photoReason(_ failure: LensFailedPhoto) -> String {
+        LensSelfEnrollRules.withLensReason(basePhotoReason(failure), reason: failure.reason)
+    }
+
+    private static func basePhotoReason(_ failure: LensFailedPhoto) -> String {
         if let message = failure.message, !message.isEmpty { return message }
         switch failure.code {
         case "NO_FACE": return "No face found, or the head is turned too far."

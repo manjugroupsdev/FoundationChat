@@ -33,6 +33,115 @@ struct LensSelfEnrollRulesTests {
         check(R.lensTile(role: "staff", permissions: [], selfSupported: true) == .myEnrollment, "staff tile after deploy")
         check(R.lensTile(role: "staff", permissions: [], selfSupported: false) == nil, "staff: no tile before deploy")
 
+        // Full-screen gate: when it blocks.
+        func gate(_ supported: Bool, _ task: String?, confirmed: Bool, online: Bool, failed: Bool = false) -> Bool {
+            R.gateRequired(supported: supported, task: task, confirmedThisLaunch: confirmed, online: online, readFailedThisLaunch: failed)
+        }
+        check(gate(true, "enroll", confirmed: true, online: true), "confirmed enroll task blocks")
+        check(gate(true, "reenroll", confirmed: true, online: false), "confirmed task blocks even offline")
+        check(!gate(true, nil, confirmed: true, online: true), "no task, no gate")
+        check(!gate(false, "enroll", confirmed: true, online: true), "unsupported never blocks")
+        check(!gate(false, "enroll", confirmed: false, online: true), "404 / unsupported cached never blocks")
+        check(gate(true, "enroll", confirmed: false, online: true), "cached task blocks before /me answers when online")
+        check(!gate(true, "enroll", confirmed: false, online: false), "offline + unconfirmed never blocks")
+        check(!gate(true, "reenroll", confirmed: false, online: true, failed: true), "/me failed this launch, unconfirmed: no block")
+        check(!gate(true, "done", confirmed: true, online: true), "unknown task no gate")
+
+        // Full-screen gate: which capture it offers.
+        check(R.gateAction(task: "enroll", grant: nil, loaded: false) == .loading, "not loaded yet")
+        check(R.gateAction(task: "enroll", grant: nil, loaded: true) == .enrollFull, "first enrollment full turn")
+        check(R.gateAction(task: "reenroll", grant: LensGrantFacts(all: true, poses: []), loaded: true) == .reenrollAll, "all grant")
+        check(R.gateAction(task: "reenroll", grant: LensGrantFacts(all: false, poses: ["slight_right", "straight", "x"]), loaded: true)
+              == .retakePoses(["straight", "slight_right"]), "granted poses, guided order")
+        check(R.gateAction(task: "reenroll", grant: LensGrantFacts(all: false, poses: []), loaded: true) == .contactAdmin, "empty grant")
+        check(R.gateAction(task: "reenroll", grant: nil, loaded: true) == .contactAdmin, "reenroll without grant")
+        check(R.gateTitle(task: "enroll") == "Enroll your face" && R.gateTitle(task: "reenroll") == "Re-enroll your face", "gate titles")
+        check(R.gateHelpLine.contains("Apps → HR → Lens"), "help line")
+
+        // 8 Dec: all five angles mandatory; a full head turn skips nothing.
+        check(R.fullSessionPoses() == ["straight", "slight_left", "more_left", "slight_right", "more_right"], "full session = all five")
+        check(R.fullSessionSkipped().isEmpty, "nothing skipped")
+        check(R.requiredPoseKeys == Set(R.poseKeys), "all five required")
+        // Single retake refused: never "Not enrolled"; side views read like any required pose.
+        check(R.retakeRefusedTitle == "This photo could not be used", "refused title")
+        for pose in R.poseKeys {
+            check(R.retakeRefusedBody(pose: pose).hasPrefix("Lens could not use this photo. Face the camera"), "required body \(pose)")
+            check(!R.isOptionalPose(pose), "\(pose) not optional")
+        }
+        // Side-view window, target, separation and the wider crop.
+        check(R.sideWindowMinYaw == 24 && R.sideWindowMaxYaw == 34 && R.sideTargetYaw == 37, "side window 24..34, target 37")
+        check(R.slightWindowMinYaw == 15 && R.slightWindowMaxYaw == 26, "slight window 15..26")
+        check(R.poseSeparationDegrees == 6, "separation 6")
+        check(R.cropFactors(absYaw: 27.9) == (width: 1.45, height: 1.6), "normal crop below 28")
+        check(R.cropFactors(absYaw: 28) == (width: 1.8, height: 1.7), "wide crop from 28")
+        check(R.cropFactors(absYaw: -30) == (width: 1.8, height: 1.7), "wide crop either side")
+
+        // Self-adjusting side window.
+        check(R.sideWindow(ease: 0) == (min: 24, max: 34), "base window")
+        check(R.sideWindow(ease: 8) == (min: 16, max: 26), "eased window")
+        check(R.sideWindow(ease: 20) == (min: 16, max: 26), "ease capped at 8")
+        check(R.easedAfterSideRefusal(0) == 8 && R.easedAfterSideRefusal(8) == 8, "+8, max 8")
+        check(R.refusedSideView(failedPoses: [nil, "more_right"]) && !R.refusedSideView(failedPoses: ["straight", "slight_left"]), "side refusal")
+        let ease = LensSideEase.shared
+        ease.reset()
+        check(ease.degrees == 0 && ease.window == (min: 24, max: 34), "ease starts 0")
+        ease.noteSideRefusal()
+        check(ease.degrees == 8 && ease.window == (min: 16, max: 26), "one refusal eases 8")
+        ease.noteSideRefusal()
+        check(ease.degrees == 8, "never beyond 8")
+        ease.reset()
+        check(ease.degrees == 0, "reset")
+
+        // Pose for an angle; the asked side view wins the overlap with slight.
+        check(R.poseFor(absYaw: 3, side: -1, asked: "more_left", ease: 0) == "straight", "straight")
+        check(R.poseFor(absYaw: 20, side: -1, asked: "slight_left", ease: 0) == "slight_left", "slight")
+        check(R.poseFor(absYaw: 25, side: -1, asked: "slight_left", ease: 0) == "slight_left", "overlap, slight asked")
+        check(R.poseFor(absYaw: 25, side: -1, asked: "more_left", ease: 0) == "more_left", "overlap, side asked wins")
+        check(R.poseFor(absYaw: 25, side: 1, asked: "more_left", ease: 0) == "slight_right", "asked side must match")
+        check(R.poseFor(absYaw: 30, side: 1, asked: "slight_right", ease: 0) == "more_right", "side window only")
+        check(R.poseFor(absYaw: 35, side: 1, asked: "more_right", ease: 0) == nil, "above window")
+        check(R.poseFor(absYaw: 18, side: -1, asked: "more_left", ease: 8) == "more_left", "eased window, asked side wins")
+        check(R.poseFor(absYaw: 18, side: -1, asked: "slight_left", ease: 8) == "slight_left", "eased overlap, slight asked")
+        check(R.poseFor(absYaw: 30, side: -1, asked: "more_left", ease: 8) == nil, "eased window top 26")
+        check(R.poseFor(absYaw: 10, side: 0, asked: nil, ease: 0) == nil, "no side")
+
+        // Side views still need both eyes and the nose between them.
+        check(R.sideViewNeedsTurnLess(absYaw: 30, landmarksOK: false, noseBetweenEyes: false, ease: 0), "no landmarks: turn less")
+        check(R.sideViewNeedsTurnLess(absYaw: 30, landmarksOK: true, noseBetweenEyes: false, ease: 0), "nose outside eyes: turn less")
+        check(!R.sideViewNeedsTurnLess(absYaw: 30, landmarksOK: true, noseBetweenEyes: true, ease: 0), "good side view")
+        check(!R.sideViewNeedsTurnLess(absYaw: 20, landmarksOK: false, noseBetweenEyes: false, ease: 0), "below side start: not this rule")
+        check(R.sideViewNeedsTurnLess(absYaw: 20, landmarksOK: false, noseBetweenEyes: false, ease: 8), "eased start 16")
+
+        // Lens reason suffix.
+        check(R.withLensReason("Too blurred.", reason: " face_yaw_too_large ") == "Too blurred. (Lens: face_yaw_too_large)", "reason appended")
+        check(R.withLensReason("Too blurred.", reason: nil) == "Too blurred.", "old server unchanged")
+        check(R.withLensReason("Too blurred.", reason: "  ") == "Too blurred.", "blank reason ignored")
+        check(R.cropFactors(absYaw: 0) == (width: 1.45, height: 1.6), "straight normal crop")
+        check(R.isPhotoRefusal(code: "NO_USABLE_FACE", failedCodes: []), "refusal code")
+        check(R.isPhotoRefusal(code: nil, failedCodes: [nil, "no_face"]), "per-photo refusal code")
+        check(!R.isPhotoRefusal(code: "LENS_NOT_READY", failedCodes: []), "busy is not a refusal")
+        check(!R.isPhotoRefusal(code: "FACE_MATCHES_ANOTHER_PERSON", failedCodes: []), "contact-admin is not a refusal")
+
+        // Manager captures grid: every slot offers Capture / Retake again.
+        for pose in R.poseKeys {
+            check(R.managerCanRetake(pose: pose, hasPhoto: false), "\(pose) empty: Capture")
+            check(R.managerCanRetake(pose: pose, hasPhoto: true), "\(pose) with photo: Retake")
+        }
+
+        // Approver's strip: guided order, one per pose (newest first), highlight / dim.
+        let caps: [String?] = ["slight_right", "straight", "bogus", nil, "straight", "more_left"]
+        var strip = R.requestStrip(capturePoses: caps, requestAll: false, requestPoses: ["straight", "more_right"])
+        check(strip.map(\.pose) == ["straight", "more_left", "slight_right"], "strip guided order, unknown dropped")
+        check(strip.map(\.captureIndex) == [1, 5, 0], "first (newest) capture per pose")
+        check(strip[0].highlighted && !strip[0].dimmed, "asked pose highlighted")
+        check(!strip[1].highlighted && strip[1].dimmed && strip[2].dimmed, "other poses dimmed")
+        strip = R.requestStrip(capturePoses: caps, requestAll: true, requestPoses: [])
+        check(strip.allSatisfy { $0.highlighted && !$0.dimmed }, "all request: every photo highlighted")
+        check(R.requestStrip(capturePoses: [], requestAll: true, requestPoses: []).isEmpty, "no saved photos")
+        strip = R.requestStrip(capturePoses: [" Slight_Left "], requestAll: false, requestPoses: ["SLIGHT_LEFT"])
+        check(strip.count == 1 && strip[0].highlighted, "pose keys normalised")
+        check(R.stripDimOpacity > 0.5 && R.stripDimOpacity < 0.6, "dim ~55%")
+
         // Task normalisation and the pinned Home card.
         check(R.task("enroll") == "enroll", "enroll")
         check(R.task(" Reenroll ") == "reenroll", "reenroll trimmed")
@@ -125,7 +234,7 @@ struct LensSelfEnrollRulesTests {
 
         // Cache keys are per staff member.
         check(R.supportedCacheKey(staffId: "j9") != R.supportedCacheKey(staffId: "k1"), "per staff cache")
-        check(R.poseKeys.count == 5 && R.requiredPoseKeys.count == 3, "pose table")
+        check(R.poseKeys.count == 5 && R.requiredPoseKeys.count == 5, "pose table")
 
         print("Lens self-enroll rules (\(count) checks): manager gate, Home task, self actions, request validation: passed")
     }

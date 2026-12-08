@@ -387,7 +387,7 @@ struct LensEnrollmentFlowView: View {
         self.startReplace = startReplace
         self.selfService = selfService
         self.onFinished = onFinished
-        _phase = State(initialValue: .capture(single.map { [$0] } ?? LensPose.guidedOrder))
+        _phase = State(initialValue: .capture(single.map { [$0] } ?? Self.fullSessionTargets))
         _replace = State(initialValue: startReplace && single == nil)
     }
 
@@ -402,6 +402,8 @@ struct LensEnrollmentFlowView: View {
         case retaken(LensEnrollResult)
         case saved
         case failure(String)
+        /// Single-photo retake that Lens refused (never "Not enrolled").
+        case retakeRefused
     }
 
     @State private var phase: Phase
@@ -420,7 +422,7 @@ struct LensEnrollmentFlowView: View {
                     allowSkip: single == nil,
                     startFront: selfService,
                     onDone: { captured in
-                        if single == nil && targets.count == LensPose.guidedOrder.count {
+                        if single == nil && targets == Self.fullSessionTargets {
                             shots = captured
                         } else {
                             for (pose, shot) in captured { shots[pose] = shot }
@@ -443,6 +445,8 @@ struct LensEnrollmentFlowView: View {
                 NavigationStack { savedScreen }
             case .failure(let message):
                 NavigationStack { failureScreen(message) }
+            case .retakeRefused:
+                NavigationStack { retakeRefusedScreen }
             }
         }
         .interactiveDismissDisabled(phase == .uploading)
@@ -463,7 +467,13 @@ struct LensEnrollmentFlowView: View {
     /// Poses on the review screen: all of them, or the one being retaken.
     private var reviewPoses: [LensPose] { single.map { [$0] } ?? LensPose.guidedOrder }
 
-    private var allTargets: [LensPose] { single.map { [$0] } ?? LensPose.guidedOrder }
+    /// A fresh full head turn asks only for the required angles; the extreme
+    /// side views start skipped (capturable by hand on the review screen).
+    static var fullSessionTargets: [LensPose] {
+        LensSelfEnrollRules.fullSessionPoses().compactMap(LensPose.init(rawValue:))
+    }
+
+    private var allTargets: [LensPose] { single.map { [$0] } ?? Self.fullSessionTargets }
 
     private var reviewScreen: some View {
         ScrollView {
@@ -564,10 +574,28 @@ struct LensEnrollmentFlowView: View {
         if single != nil, let photo = photos.first {
             do {
                 let result = try await LensEnrollmentAPIService.retake(token: token, staffId: staff.staffId, photo: photo)
+                // A 2xx that still says Lens didn't use the photo is a refusal too.
+                let refused = !result.isWaitingForLens && result.lensStatus != "enrolled"
+                    && (result.ok == false || !(result.failed ?? []).isEmpty)
+                    && LensSelfEnrollRules.isPhotoRefusal(code: nil, failedCodes: (result.failed ?? []).map(\.code))
+                if refused {
+                    if LensSelfEnrollRules.isSidePose(photo.pose) { LensSideEase.shared.noteSideRefusal() }
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    phase = .retakeRefused
+                    return
+                }
                 didEnroll = true
                 UINotificationFeedbackGenerator().notificationOccurred(result.isWaitingForLens ? .warning : .success)
                 phase = .retaken(result)
+            } catch let error as LensEnrollError
+                where LensSelfEnrollRules.isPhotoRefusal(code: error.code, failedCodes: error.failed.map(\.code)) {
+                if LensSelfEnrollRules.isSidePose(photo.pose) { LensSideEase.shared.noteSideRefusal() }
+                lastError = error
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                phase = .retakeRefused
             } catch let error as LensEnrollError {
+                // 422 refusing a side view also eases the side window.
+                if error.status == 422, LensSelfEnrollRules.isSidePose(photo.pose) { LensSideEase.shared.noteSideRefusal() }
                 lastError = error
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
                 phase = .failure(error.localizedDescription)
@@ -582,7 +610,11 @@ struct LensEnrollmentFlowView: View {
                 token: token, staffId: staff.staffId, replace: replace, photos: photos
             )
             didEnroll = result.addedSamples > 0
-            UINotificationFeedbackGenerator().notificationOccurred(result.mustRetake ? .warning : .success)
+            // Lens refused a side view: ease the side window for the next head turn.
+            if LensSelfEnrollRules.refusedSideView(failedPoses: (result.failed ?? []).map(\.pose)) {
+                LensSideEase.shared.noteSideRefusal()
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(uploadOutcome(of: result).isSuccess ? .success : .warning)
             phase = .result(result)
         } catch let error as LensEnrollError where error.savedForLater {
             // Lens is down / not configured but the photos are on the profile.
@@ -591,6 +623,10 @@ struct LensEnrollmentFlowView: View {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             phase = .saved
         } catch let error as LensEnrollError {
+            // 422 / NO_USABLE_FACE / PHOTO_NOT_USED naming a side view: ease the window.
+            if LensSelfEnrollRules.refusedSideView(failedPoses: error.failed.map(\.pose)) {
+                LensSideEase.shared.noteSideRefusal()
+            }
             lastError = error
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             phase = .failure(error.localizedDescription)
@@ -602,8 +638,21 @@ struct LensEnrollmentFlowView: View {
 
     // MARK: Result
 
+    private func uploadOutcome(of result: LensEnrollResult) -> LensUploadOutcome {
+        LensUploadOutcome.evaluate(
+            sentPoses: shots.keys.map(\.rawValue),
+            accepted: result.addedSamples,
+            needsRetake: result.needsRetake,
+            failed: (result.failed ?? []).map { (pose: $0.pose, reason: LensMessages.photoReason($0)) }
+        )
+    }
+
+    /// Success: enrolled (optional side views refused are "Not used (optional)",
+    /// in secondary text). Partial: plain count, the REQUIRED angles Lens refused
+    /// and why, and the only main action is Record again (restarts the head turn).
     private func resultScreen(_ result: LensEnrollResult) -> some View {
-        let ok = !result.mustRetake
+        let outcome = uploadOutcome(of: result)
+        let ok = outcome.isSuccess
         return ScrollView {
             VStack(spacing: 18) {
                 Image(systemName: ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
@@ -611,17 +660,23 @@ struct LensEnrollmentFlowView: View {
                     .foregroundStyle(ok ? Color(hex: 0x16A34A) : Color(hex: 0xD97706))
                     .symbolEffect(.bounce, value: ok)
                     .padding(.top, 24)
-                Text(ok ? (selfService ? "You're enrolled" : "\(staff.displayName) is enrolled") : "Only \(result.addedSamples) of \(shots.count) photos were saved")
+                Text(ok ? (selfService ? "You're enrolled" : "\(staff.displayName) is enrolled") : outcome.headline)
                     .font(.system(size: 20, weight: .bold))
                     .multilineTextAlignment(.center)
                 Text(ok
                      ? "\(result.addedSamples) photos added · \(result.faceSamples ?? result.addedSamples) on file"
-                     : "Record again so the cameras have at least 3 good photos.")
+                     : outcome.partialExplanation)
                     .font(.system(size: 14))
                     .foregroundStyle(Color.appSecondaryText)
                     .multilineTextAlignment(.center)
 
-                failedList(result.failed ?? [])
+                if !outcome.requiredRefused.isEmpty {
+                    refusalList(title: "Refused by Lens", items: outcome.requiredRefused, prefix: nil, isError: true)
+                }
+                if !outcome.optionalRefused.isEmpty {
+                    refusalList(title: ok ? "Optional photos" : "Optional photos (not needed)",
+                                items: outcome.optionalRefused, prefix: "Not used (optional): ", isError: false)
+                }
             }
             .padding(16)
             .frame(maxWidth: .infinity)
@@ -630,15 +685,17 @@ struct LensEnrollmentFlowView: View {
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 10) {
                 if !ok {
-                    Button("Record again") {
+                    Button {
                         shots = [:]
                         // Self re-enroll stays a replace (the grant allows only that).
                         if !selfService { replace = false }
                         phase = .capture(allTargets)
+                    } label: {
+                        MconnectButtonLabel("Record again", systemImage: "arrow.counterclockwise")
                     }
                     .buttonStyle(.mconnect(.primary))
                 }
-                Button("Done") { close() }
+                Button(ok ? "Done" : "Close") { close() }
                     .buttonStyle(.mconnect(ok ? .primary : .secondary))
             }
             .padding(.horizontal, 16)
@@ -678,6 +735,58 @@ struct LensEnrollmentFlowView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .background(.bar)
+        }
+        .navigationTitle("Retake")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// Lens refused a single retake. Warning, not error: the enrollment is fine.
+    private var retakeRefusedScreen: some View {
+        let pose = single ?? .straight
+        let optional = LensSelfEnrollRules.isOptionalPose(pose.rawValue)
+        return ScrollView {
+            VStack(spacing: 18) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 52, weight: .semibold))
+                    .foregroundStyle(Color(hex: 0xD97706))
+                    .padding(.top, 24)
+                Text(LensSelfEnrollRules.retakeRefusedTitle)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Color(hex: 0xB45309))
+                    .multilineTextAlignment(.center)
+                Text(LensSelfEnrollRules.retakeRefusedBody(pose: pose.rawValue))
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.appSecondaryText)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color.appScreenBackground)
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 10) {
+                if optional {
+                    Button("Close") { close() }
+                        .buttonStyle(.mconnect(.primary))
+                    Button("Try again") {
+                        shots = [:]
+                        phase = .capture(allTargets)
+                    }
+                    .buttonStyle(.mconnect(.secondary))
+                } else {
+                    Button("Take it again") {
+                        shots = [:]
+                        phase = .capture(allTargets)
+                    }
+                    .buttonStyle(.mconnect(.primary))
+                    Button("Close") { close() }
+                        .buttonStyle(.mconnect(.secondary))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.bar)
         }
         .navigationTitle("Retake")
         .navigationBarTitleDisplayMode(.inline)
@@ -761,6 +870,40 @@ struct LensEnrollmentFlowView: View {
         }
         .navigationTitle("Enrollment")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// Per-photo refusals: required ones in red, optional ones in secondary text.
+    private func refusalList(title: String, items: [LensUploadOutcome.Refusal], prefix: String?, isError: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.appSecondaryText)
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                HStack(alignment: .top, spacing: 10) {
+                    if let pose = item.pose.flatMap(LensPose.init(rawValue:)),
+                       let data = shots[pose]?.jpeg, let image = UIImage(data: data) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 40, height: 52)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .opacity(isError ? 1 : 0.7)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(isError ? Color(hex: 0xDC2626) : Color.appPrimaryText)
+                        Text((prefix ?? "") + item.reason)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.appSecondaryText)
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.appSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     @ViewBuilder
@@ -1025,9 +1168,12 @@ struct LensCapturesView: View {
                 Button(picked ? "Selected" : "Select") { togglePick(pose) }
                     .buttonStyle(.mconnect(picked ? .primary : .secondary, compact: true))
             } else {
-                Button(shot == nil ? "Capture" : "Retake") { retakePose = pose }
-                    .buttonStyle(.mconnect(.secondary, compact: true))
-                    .disabled(busy != nil || !loaded)
+                // No Capture on an empty optional slot (Lens refuses those angles).
+                if LensSelfEnrollRules.managerCanRetake(pose: pose.rawValue, hasPhoto: shot != nil) {
+                    Button(shot == nil ? "Capture" : "Retake") { retakePose = pose }
+                        .buttonStyle(.mconnect(.secondary, compact: true))
+                        .disabled(busy != nil || !loaded)
+                }
                 if let shot {
                     Button(busy == shot.captureId ? "Deleting…" : "Delete") {
                         confirmDelete = DeleteTarget(captureId: shot.captureId, pose: pose)

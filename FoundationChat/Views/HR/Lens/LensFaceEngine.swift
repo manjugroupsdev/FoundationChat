@@ -43,7 +43,8 @@ nonisolated enum LensPose: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var isRequired: Bool { self == .straight || self == .slightLeft || self == .slightRight }
+    /// 8 Dec: all five angles are mandatory (no skip, no "Optional" tag).
+    var isRequired: Bool { LensSelfEnrollRules.requiredPoseKeys.contains(rawValue) }
 
     /// -1 subject's left, +1 subject's right, 0 straight.
     var side: Int {
@@ -59,20 +60,16 @@ nonisolated enum LensPose: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .straight: return 0
         case .slightLeft, .slightRight: return 22
-        case .moreLeft, .moreRight: return 47
+        case .moreLeft, .moreRight: return LensSelfEnrollRules.sideTargetYaw
         }
     }
 
-    static func bucket(yaw: Double, side: Int) -> LensPose? {
-        if yaw <= 5 { return .straight }
-        guard side != 0 else { return nil }
-        // Capture windows sit inside the doc's ranges with gaps between them, so
-        // a head held near a boundary (e.g. 20 degrees) can't fill two poses.
-        // User's angles (18 Nov): slight 15..30, more 45..50, straight within 5.
-        if yaw >= 15 && yaw <= 30 { return side < 0 ? .slightLeft : .slightRight }
-        // "More" = a real side turn (slight and more looked the same at 22..30).
-        if yaw >= 45 && yaw <= 50 { return side < 0 ? .moreLeft : .moreRight }
-        return nil
+    /// Angles (8 Dec final): straight within 5, slight 15..26, more 24..34 minus
+    /// the process-wide ease. The asked side view wins the overlap with slight
+    /// (LensSelfEnrollRules.poseFor).
+    static func bucket(yaw: Double, side: Int, asked: LensPose? = nil) -> LensPose? {
+        LensSelfEnrollRules.poseFor(absYaw: yaw, side: side, asked: asked?.rawValue, ease: LensSideEase.shared.degrees)
+            .flatMap(LensPose.init(rawValue:))
     }
 }
 
@@ -157,7 +154,8 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
     private var holdPose: LensPose?
     private var holdStart: Double = 0
     /// Best frame of the current hold, with the face box (normalized, top-left origin) for the head crop.
-    private var holdBest: (score: Double, image: CGImage, widthPx: Int, face: CGRect)?
+    /// `ignored`: small background faces (normalized, top-left) painted over in the crop.
+    private var holdBest: (score: Double, image: CGImage, widthPx: Int, face: CGRect, ignored: [CGRect], yaw: Double)?
     private var lastPublish: Double = 0
     private var finished = false
 
@@ -345,9 +343,13 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         var widthNorm: Double = 0
         var widthPx: Double = 0
         var rectTopLeft = CGRect.zero // normalized, top-left origin
+        /// Small, far faces (< 50% of the main face width): ignored, masked in the crop.
+        var ignoredTopLeft: [CGRect] = []
         var eyesOpen = true
         var mouthClosed = true
         var landmarksOK = false
+        /// Nose centre lies between the two eye centres (a side view still shows both eyes).
+        var noseBetweenEyes = false
         var quality: Double = 0
         var sharpness: Double = 0
         var faceLuma: Double = 128
@@ -364,11 +366,19 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         rectangles.revision = VNDetectFaceRectanglesRequestRevision3
         guard (try? handler.perform([rectangles])) != nil,
               let faces = rectangles.results, !faces.isEmpty else { return result }
-        result.faceCount = faces.count
-        // Ignore tiny background faces when counting people.
-        let meaningful = faces.filter { $0.boundingBox.width > 0.12 }
-        result.faceCount = max(1, meaningful.count)
-        guard let face = faces.max(by: { $0.boundingBox.width < $1.boundingBox.width }) else { return result }
+        // Main face = the largest box. Faces under half its width are far
+        // away (ignored, painted over in the photo); comparable ones still block.
+        let boxes = faces.map { observation -> LensFaceBox in
+            let b = observation.boundingBox
+            return LensFaceBox(x: Double(b.minX), y: Double(1 - b.maxY), width: Double(b.width), height: Double(b.height))
+        }
+        let choice = LensFaceChoice.choose(boxes)
+        guard let mainIndex = choice.main else { return result }
+        result.faceCount = choice.peopleCount
+        result.ignoredTopLeft = choice.ignored.map {
+            CGRect(x: boxes[$0].x, y: boxes[$0].y, width: boxes[$0].width, height: boxes[$0].height)
+        }
+        let face = faces[mainIndex]
 
         let box = face.boundingBox
         result.widthNorm = Double(box.width)
@@ -399,6 +409,7 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
             let eyeMidX = (eyeA.x + eyeB.x) / 2
             let interocular = max(1, hypot(eyeA.x - eyeB.x, eyeA.y - eyeB.y))
             let noseX = centroid(nose).x
+            result.noseBetweenEyes = noseX >= min(eyeA.x, eyeB.x) && noseX <= max(eyeA.x, eyeB.x)
             let offset = Double((noseX - eyeMidX) / interocular)
             // Unmirrored image: nose right of the eyes = turned to subject's left.
             result.side = abs(offset) < 0.03 ? 0 : (offset > 0 ? -1 : 1)
@@ -499,11 +510,16 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         if a.widthNorm > 0.78 { return .moveBack }
         if abs(a.cx - 0.5) > 0.2 || abs(a.cy - 0.45) > 0.22
             || a.rectTopLeft.minY < 0.02 || a.rectTopLeft.maxY > 0.98 { return .centerFace }
-        // Side turns (more left/right, >= 26 deg) hide the far eye: no landmark
-        // or eye rule there, one clear, still, sharp face is enough.
-        let sideTurn = a.yaw >= 45
-        if !a.landmarksOK && !sideTurn { return .faceCovered }
-        if a.yaw > 50 { return .turnLess }
+        // Side views (above the eased side-window start) must still show both
+        // eyes with the nose between them, else the head is turned too far.
+        let ease = LensSideEase.shared.degrees
+        let window = LensSelfEnrollRules.sideWindow(ease: ease)
+        let sideTurn = a.yaw > window.min
+        if LensSelfEnrollRules.sideViewNeedsTurnLess(
+            absYaw: a.yaw, landmarksOK: a.landmarksOK, noseBetweenEyes: a.noseBetweenEyes, ease: ease
+        ) { return .turnLess }
+        if !a.landmarksOK { return .faceCovered }
+        if a.yaw > window.max { return .turnLess }
         if a.pitch > maxPitch || a.roll > maxRoll { return .keepLevel }
         if !a.eyesOpen && !sideTurn { return .openEyes }
         if !a.mouthClosed { return .closeMouth }
@@ -542,11 +558,11 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         }
         history.removeAll { now - $0.t > 1.0 }
 
-        let bucket = liveHint == nil ? LensPose.bucket(yaw: a.yaw, side: a.side) : nil
+        let bucket = liveHint == nil ? LensPose.bucket(yaw: a.yaw, side: a.side, asked: currentTarget) : nil
         // Only the pose being asked for (guided order) can capture, and only from a
         // head angle clearly different from the photos already taken (8 deg).
         let signedYaw = a.yaw * Double(a.side == 0 ? 1 : a.side)
-        let distinct = capturedYaw.allSatisfy { pose, yaw in pose == bucket || abs(signedYaw - yaw) >= 15 }
+        let distinct = capturedYaw.allSatisfy { pose, yaw in pose == bucket || abs(signedYaw - yaw) >= LensSelfEnrollRules.poseSeparationDegrees }
         let wanted = bucket != nil && bucket == currentTarget && distinct
         let still = isStill(now: now)
 
@@ -557,9 +573,10 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
             } else if a.side == -target.side && a.yaw > 5 {
                 liveHint = .turnOtherWay
             } else if a.side == target.side || a.yaw <= 5 {
-                // Guide to the pose's capture window (slight 15..30, more 45..50).
-                let lo: Double = target.idealYaw > 30 ? 45 : 15
-                let hi: Double = target.idealYaw > 30 ? 50 : 30
+                // Guide to the pose's capture window (slight 15..26, more 24..34 minus ease).
+                let side = LensSideEase.shared.window
+                let lo: Double = target.idealYaw > 30 ? side.min : LensSelfEnrollRules.slightWindowMinYaw
+                let hi: Double = target.idealYaw > 30 ? side.max : LensSelfEnrollRules.slightWindowMaxYaw
                 liveHint = a.yaw < lo ? .turnMore : (a.yaw > hi ? .turnLess : nil)
             }
         }
@@ -572,10 +589,10 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
                 holdBest = nil
             }
             if holdBest == nil || score > holdBest!.score, let image = makeImage(pixelBuffer) {
-                holdBest = (score, image, Int(a.widthPx), a.rectTopLeft)
+                holdBest = (score, image, Int(a.widthPx), a.rectTopLeft, a.ignoredTopLeft, a.yaw)
             }
             if now - holdStart >= holdDuration, let best = holdBest {
-                let cropped = faceCrop(best.image, face: best.face)
+                let cropped = faceCrop(best.image, face: best.face, ignored: best.ignored, absYaw: best.yaw)
                 guard let jpeg = jpegData(cropped.image) else { return }
                 let faceWidth = Int(Double(best.widthPx) * cropped.scale)
                 captured[pose] = LensShot(pose: pose, jpeg: jpeg, quality: best.score, faceWidthPx: faceWidth)
@@ -615,18 +632,30 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
 
     /// The head with a small margin (LensFaceCrop), never the shirt and waist:
     /// native pixels, upscaled only when the crop is tiny. Full frame if the crop fails.
-    private func faceCrop(_ image: CGImage, face: CGRect) -> (image: CGImage, scale: Double) {
+    /// Ignored background faces inside the crop are painted flat gray so Lens
+    /// sees only the main face.
+    /// Side views (|yaw| >= 35) use a wider crop so the ear and back of the head stay in.
+    private func faceCrop(_ image: CGImage, face: CGRect, ignored: [CGRect] = [], absYaw: Double = 0) -> (image: CGImage, scale: Double) {
         let w = image.width, h = image.height
+        let factors = LensSelfEnrollRules.cropFactors(absYaw: absYaw)
         let box = LensFaceCrop.cropBox(
             faceLeft: Double(face.minX) * Double(w), faceTop: Double(face.minY) * Double(h),
             faceWidth: Double(face.width) * Double(w), faceHeight: Double(face.height) * Double(h),
-            imageWidth: w, imageHeight: h
+            imageWidth: w, imageHeight: h,
+            widthFactor: factors.width, heightFactor: factors.height
         )
         guard let crop = image.cropping(to: CGRect(x: box.left, y: box.top, width: box.width, height: box.height)) else {
             return (image, 1)
         }
         let out = LensFaceCrop.outputSize(cropWidth: box.width, cropHeight: box.height)
-        guard out.width != box.width || out.height != box.height else { return (crop, 1) }
+        let masks = LensFaceChoice.maskRects(
+            ignored: ignored.map {
+                LensFaceBox(x: Double($0.minX), y: Double($0.minY), width: Double($0.width), height: Double($0.height))
+                    .scaled(x: Double(w), y: Double(h))
+            },
+            crop: LensFaceBox(x: Double(box.left), y: Double(box.top), width: Double(box.width), height: Double(box.height))
+        )
+        guard out.width != box.width || out.height != box.height || !masks.isEmpty else { return (crop, 1) }
         guard let space = crop.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(
                 data: nil, width: out.width, height: out.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -634,8 +663,19 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
               ) else { return (crop, 1) }
         context.interpolationQuality = .high
         context.draw(crop, in: CGRect(x: 0, y: 0, width: out.width, height: out.height))
-        guard let scaled = context.makeImage() else { return (crop, 1) }
-        return (scaled, Double(out.width) / Double(box.width))
+        let scale = Double(out.width) / Double(box.width)
+        if !masks.isEmpty {
+            // Flat neutral gray; CGContext is bottom-left origin, masks are top-left crop pixels.
+            let gray = CGFloat(LensFaceChoice.maskGray)
+            context.setFillColor(red: gray, green: gray, blue: gray, alpha: 1)
+            let sy = Double(out.height) / Double(box.height)
+            for mask in masks {
+                let m = mask.scaled(x: scale, y: sy)
+                context.fill(CGRect(x: m.x, y: Double(out.height) - m.maxY, width: m.width, height: m.height))
+            }
+        }
+        guard let rendered = context.makeImage() else { return (crop, 1) }
+        return (rendered, scale)
     }
 
     private func jpegData(_ image: CGImage) -> Data? {
@@ -708,7 +748,8 @@ nonisolated enum LensFaceCrop {
 
     static func cropBox(
         faceLeft: Double, faceTop: Double, faceWidth: Double, faceHeight: Double,
-        imageWidth: Int, imageHeight: Int
+        imageWidth: Int, imageHeight: Int,
+        widthFactor: Double = LensFaceCrop.widthFactor, heightFactor: Double = LensFaceCrop.heightFactor
     ) -> Box {
         guard imageWidth > 0, imageHeight > 0 else { return Box(left: 0, top: 0, width: max(0, imageWidth), height: max(0, imageHeight)) }
         guard faceWidth > 0, faceHeight > 0 else { return Box(left: 0, top: 0, width: imageWidth, height: imageHeight) }

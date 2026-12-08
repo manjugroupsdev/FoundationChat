@@ -50,6 +50,57 @@ nonisolated struct LensSelfActions: Equatable, Sendable {
     var rejectionNote: String?
 }
 
+/// What the full-screen enrollment gate offers.
+nonisolated enum LensGateAction: Equatable, Sendable {
+    /// Cached task; /me details not in yet (button waits).
+    case loading
+    /// First enrollment: full guided head turn, replace = false.
+    case enrollFull
+    /// Grant for all photos: full head turn, replace = true.
+    case reenrollAll
+    /// Grant for some poses: Capture / Retake each (single-pose path).
+    case retakePoses([String])
+    /// Task set but nothing the app can capture (no usable grant): ask the admin.
+    case contactAdmin
+}
+
+/// One thumbnail in the approver's strip of a re-enroll request.
+nonisolated struct LensRequestStripItem: Equatable, Sendable {
+    let pose: String
+    /// Index into the captures array the strip was built from.
+    let captureIndex: Int
+    /// The person asked to redo this photo (every photo when all = true).
+    let highlighted: Bool
+    /// A selected-poses request: photos not asked for are dimmed.
+    let dimmed: Bool
+}
+
+/// Process-wide side-window ease (degrees), shared by the capture engine and
+/// the upload paths. Starts 0; +8 (max 8) per Lens refusal of a side view.
+nonisolated final class LensSideEase: @unchecked Sendable {
+    static let shared = LensSideEase()
+    private let lock = NSLock()
+    private var value = 0.0
+
+    var degrees: Double {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    var window: (min: Double, max: Double) { LensSelfEnrollRules.sideWindow(ease: degrees) }
+
+    func noteSideRefusal() {
+        lock.lock(); defer { lock.unlock() }
+        value = LensSelfEnrollRules.easedAfterSideRefusal(value)
+    }
+
+    /// For tests.
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        value = 0
+    }
+}
+
 nonisolated enum LensTileTarget: Equatable, Sendable {
     case staffList
     case myEnrollment
@@ -65,7 +116,80 @@ nonisolated enum LensRequestValidation: Equatable, Sendable {
 nonisolated enum LensSelfEnrollRules {
     /// §7 pose keys in the guided order (straight, left, right).
     static let poseKeys = ["straight", "slight_left", "more_left", "slight_right", "more_right"]
-    static let requiredPoseKeys: Set<String> = ["straight", "slight_left", "slight_right"]
+    /// 8 Dec: all five angles are mandatory.
+    static let requiredPoseKeys: Set<String> = ["straight", "slight_left", "more_left", "slight_right", "more_right"]
+
+    // Capture angle windows (8 Dec final, Android parity after the K13 test:
+    // Lens answers NO_FACE for deep 3/4 turns, so side views capture small).
+    /// Slight left / right: |yaw| 15..26.
+    static let slightWindowMinYaw = 15.0
+    static let slightWindowMaxYaw = 26.0
+    /// More left / right base window: |yaw| 24..34; "turn less" above it.
+    static let sideWindowMinYaw = 24.0
+    static let sideWindowMaxYaw = 34.0
+    static let sideTargetYaw = 37.0
+    /// A new photo must differ this much in head angle from the ones already taken.
+    static let poseSeparationDegrees = 6.0
+    /// From this |yaw| the crop sent to Lens is wider (keeps the ear and back of the head).
+    static let wideCropFromYaw = 28.0
+
+    /// Self-adjusting side window: each Lens refusal of a side view eases the
+    /// window down by `sideEaseStep`, at most `sideEaseMax` in total.
+    static let sideEaseStep = 8.0
+    static let sideEaseMax = 8.0
+
+    static func sideWindow(ease: Double) -> (min: Double, max: Double) {
+        let e = min(max(0, ease), sideEaseMax)
+        return (sideWindowMinYaw - e, sideWindowMaxYaw - e)
+    }
+
+    static func easedAfterSideRefusal(_ ease: Double) -> Double {
+        min(sideEaseMax, max(0, ease) + sideEaseStep)
+    }
+
+    static func isSidePose(_ pose: String?) -> Bool {
+        let key = normalized(pose)
+        return key == "more_left" || key == "more_right"
+    }
+
+    /// An upload where Lens refused at least one side view (eases the window).
+    static func refusedSideView(failedPoses: [String?]) -> Bool {
+        failedPoses.contains { isSidePose($0) }
+    }
+
+    /// Pose for a head angle (|yaw| degrees, side -1 left / +1 right / 0).
+    /// When the asked pose is a side view and the angle is inside its (eased)
+    /// window on the right side, the asked pose wins over the overlapping
+    /// slight window.
+    static func poseFor(absYaw yaw: Double, side: Int, asked: String?, ease: Double) -> String? {
+        if yaw <= 5 { return "straight" }
+        guard side != 0 else { return nil }
+        let window = sideWindow(ease: ease)
+        let inSide = yaw >= window.min && yaw <= window.max
+        let sideKey = side < 0 ? "more_left" : "more_right"
+        if inSide, normalized(asked) == sideKey { return sideKey }
+        if yaw >= slightWindowMinYaw && yaw <= slightWindowMaxYaw { return side < 0 ? "slight_left" : "slight_right" }
+        if inSide { return sideKey }
+        return nil
+    }
+
+    /// Above the side-window start the face must still show both eyes with
+    /// the nose between them; otherwise the head is turned too far: "turn less".
+    static func sideViewNeedsTurnLess(absYaw: Double, landmarksOK: Bool, noseBetweenEyes: Bool, ease: Double) -> Bool {
+        absYaw > sideWindow(ease: ease).min && (!landmarksOK || !noseBetweenEyes)
+    }
+
+    /// Per-photo message plus Lens's own reason when the server sends one.
+    static func withLensReason(_ message: String, reason: String?) -> String {
+        let raw = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? message : "\(message) (Lens: \(raw))"
+    }
+    static let normalCropFactors = (width: 1.45, height: 1.6)
+    static let sideCropFactors = (width: 1.8, height: 1.7)
+
+    static func cropFactors(absYaw: Double) -> (width: Double, height: Double) {
+        abs(absYaw) >= wideCropFromYaw ? sideCropFactors : normalCropFactors
+    }
     static let maxReasonLength = 300
     static let managePermission = "lens.reenroll"
 
@@ -125,6 +249,119 @@ nonisolated enum LensSelfEnrollRules {
 
     static func isHomeCardVisible(supported: Bool, task raw: String?) -> Bool {
         homeCardTitle(supported: supported, task: raw) != nil
+    }
+
+    // MARK: Full-screen enrollment gate
+
+    /// The gate covers the whole app while the signed-in staff member has a
+    /// Lens task. Never when the feature isn't deployed (404 / unsupported).
+    /// A task only remembered from an earlier launch blocks only while the
+    /// phone is online and /me hasn't failed this launch: enrollment needs the
+    /// network, and offline attendance must keep working. Once /me confirmed
+    /// the task this launch, it blocks until the server clears it.
+    static func gateRequired(
+        supported: Bool,
+        task raw: String?,
+        confirmedThisLaunch: Bool,
+        online: Bool,
+        readFailedThisLaunch: Bool
+    ) -> Bool {
+        guard supported, task(raw) != nil else { return false }
+        if confirmedThisLaunch { return true }
+        return online && !readFailedThisLaunch
+    }
+
+    /// The capture the gate offers. `loaded`: /me answered this launch.
+    static func gateAction(task raw: String?, grant: LensGrantFacts?, loaded: Bool) -> LensGateAction {
+        guard loaded else { return .loading }
+        if let grant {
+            if grant.all { return .reenrollAll }
+            let poses = orderedPoses(grant.poses)
+            return poses.isEmpty ? .contactAdmin : .retakePoses(poses)
+        }
+        switch task(raw) {
+        case "enroll": return .enrollFull
+        case "reenroll": return .contactAdmin
+        default: return .loading
+        }
+    }
+
+    static func gateTitle(task raw: String?) -> String {
+        task(raw) == "reenroll" ? "Re-enroll your face" : "Enroll your face"
+    }
+
+    static func gateReason(task raw: String?) -> String {
+        task(raw) == "reenroll"
+            ? "Your admin asked you to retake your face photos so the office cameras keep recognising you."
+            : "Mconnect needs your face photos once so the office cameras can recognise you for attendance."
+    }
+
+    static let gateHelpLine = "Can't finish? Ask your admin to enroll you from Apps → HR → Lens."
+
+    // MARK: Capture session targets
+
+    /// 8 Dec: all five angles are mandatory, so a full head turn (and Record
+    /// again) skips nothing. Kept as a named rule so the policy is in one place.
+    static let optionalPosesSkippedByDefault: Set<String> = []
+
+    /// Poses a fresh full head turn asks for, guided order.
+    static func fullSessionPoses() -> [String] {
+        poseKeys.filter { !optionalPosesSkippedByDefault.contains($0) }
+    }
+
+    /// Poses already skipped when a full session starts.
+    static func fullSessionSkipped() -> Set<String> { optionalPosesSkippedByDefault }
+
+    /// Manager captures grid: every pose is mandatory (8 Dec), so every slot
+    /// offers Capture (empty) or Retake (has a photo).
+    static func managerCanRetake(pose: String, hasPhoto: Bool) -> Bool { true }
+
+    // MARK: Single-photo retake refused by Lens
+
+    /// Error / per-photo codes meaning "Lens couldn't use this photo" (the
+    /// staff member retakes), as opposed to network / busy / contact-admin.
+    static let photoRefusalCodes: Set<String> = [
+        "NO_USABLE_FACE", "PHOTO_NOT_USED", "PHOTOS_SHOW_DIFFERENT_PEOPLE", "NO_FACE",
+        "BLURRY_OR_POOR_QUALITY_FACE", "FACE_TOO_SMALL", "INVALID_IMAGE", "NOT_SAME_PERSON"
+    ]
+
+    static func isPhotoRefusal(code: String?, failedCodes: [String?]) -> Bool {
+        if let code, photoRefusalCodes.contains(code.uppercased()) { return true }
+        return failedCodes.contains { $0.map { photoRefusalCodes.contains($0.uppercased()) } ?? false }
+    }
+
+    static let retakeRefusedTitle = "This photo could not be used"
+
+    /// Never "Not enrolled": one refused retake doesn't touch the enrollment.
+    static func retakeRefusedBody(pose: String) -> String {
+        optionalPosesSkippedByDefault.contains(normalized(pose))
+            ? "Lens could not use this side view (the head is turned too far or the face is not clear). It is optional, so your enrollment is not affected. Close this screen, or try again facing the camera."
+            : "Lens could not use this photo. Face the camera in good light, keep other people out of the frame and take it again."
+    }
+
+    static func isOptionalPose(_ pose: String) -> Bool { optionalPosesSkippedByDefault.contains(normalized(pose)) }
+
+    // MARK: Approver's photo strip
+
+    /// Opacity of photos the request doesn't cover (selected-poses requests).
+    static let stripDimOpacity = 0.55
+
+    /// The person's saved photos for a request row: one per pose (the first
+    /// capture of each pose: captures come newest first), guided order,
+    /// unknown poses dropped. Requested poses highlighted (all when `all`);
+    /// the others dimmed when only some poses were asked for.
+    static func requestStrip(capturePoses: [String?], requestAll: Bool, requestPoses: [String]) -> [LensRequestStripItem] {
+        var firstIndex: [String: Int] = [:]
+        for (i, raw) in capturePoses.enumerated() {
+            let key = normalized(raw)
+            if poseKeys.contains(key), firstIndex[key] == nil { firstIndex[key] = i }
+        }
+        let asked = Set(orderedPoses(requestPoses))
+        return poseKeys.compactMap { key in
+            guard let index = firstIndex[key] else { return nil }
+            let highlighted = requestAll || asked.contains(key)
+            return LensRequestStripItem(pose: key, captureIndex: index, highlighted: highlighted, dimmed: !requestAll && !highlighted)
+        }
     }
 
     /// Known pose keys only, de-duplicated, in the guided order.
