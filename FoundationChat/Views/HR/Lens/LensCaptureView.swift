@@ -142,7 +142,7 @@ struct LensCaptureView: View {
     private var bottomPanel: some View {
         VStack(spacing: 12) {
             if model.snapshot.ready {
-                Label("Ready – tap to take the photo", systemImage: "checkmark.circle.fill")
+                Label("Tap the button to take the photo", systemImage: "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
@@ -185,8 +185,8 @@ struct LensCaptureView: View {
         .animation(.easeOut(duration: 0.2), value: model.snapshot.ready)
     }
 
-    /// Big round shutter: grey and disabled until the live frame passes every
-    /// check for the current pose, then the brand colour.
+    /// Big round shutter: grey and disabled until a face is visible in the live
+    /// frame (any angle), then the brand colour.
     private var shutterButton: some View {
         let ready = model.snapshot.ready && !model.snapshot.isFinished
         return Button { model.shoot() } label: {
@@ -251,7 +251,7 @@ struct LensCaptureView: View {
 
     @ViewBuilder
     private func turnArrow(oval: CGRect) -> some View {
-        if let target = model.snapshot.target, target.side != 0, !model.snapshot.ready {
+        if let target = model.snapshot.target, target.side != 0 {
             // Front preview is mirrored (subject's left = screen left); the back
             // camera's isn't (subject's left = screen right).
             let left = model.usingFront ? target.side < 0 : target.side > 0
@@ -308,7 +308,7 @@ struct LensCaptureView: View {
 
 /// Oval guide: an arc per pose (top = straight, sides = left / right) that
 /// fills as each photo is taken; the target arc fills as the head reaches the
-/// pose and turns green when the shutter is ready.
+/// guide angle (guidance only, it never blocks the shutter).
 private struct LensPoseRing: View {
     let snapshot: LensEngineSnapshot
     let targets: [LensPose]
@@ -332,11 +332,11 @@ private struct LensPoseRing: View {
                         .transition(.opacity)
                 } else if isTarget {
                     // Progress bar for the asked-for pose: fills as the head turns
-                    // toward it (0..0.75); full and green once the shutter is ready.
+                    // toward the guide angle, green once there.
                     let p = progress(for: pose)
                     let span = filledRange(range, p)
                     EllipseArc(start: span.0, end: span.1)
-                        .stroke(p >= 0.75 ? Color(hex: 0x22C55E) : Color(hex: 0x3B82F6),
+                        .stroke(p >= 1 ? Color(hex: 0x22C55E) : Color(hex: 0x3B82F6),
                                 style: StrokeStyle(lineWidth: 7, lineCap: .round))
                         .animation(.easeOut(duration: 0.15), value: p)
                 }
@@ -353,7 +353,6 @@ private struct LensPoseRing: View {
 
     /// 0..1 progress toward `pose` from the live yaw (signed: negative = subject's left).
     private func progress(for pose: LensPose) -> Double {
-        if snapshot.ready && snapshot.target == pose { return 1 }
         guard snapshot.faceFound else { return 0 }
         let yaw = snapshot.yaw
         let turn: Double
@@ -371,7 +370,7 @@ private struct LensPoseRing: View {
             else if toward <= hi { turn = 1 }
             else { turn = max(0.4, 1 - (toward - hi) / 12) }
         }
-        return 0.75 * turn
+        return turn
     }
 
     /// The filled part of an arc: from the end nearest the top outward (sides),
