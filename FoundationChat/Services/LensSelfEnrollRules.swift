@@ -124,51 +124,15 @@ nonisolated enum LensSelfEnrollRules {
     /// All three are mandatory.
     static let requiredPoseKeys: Set<String> = ["straight", "slight_left", "slight_right"]
 
-    // Shutter angle windows (|yaw| degrees as the engine reads it).
-    /// Straight: |yaw| <= 8.
+    // Guide angles (|yaw| degrees): only for the oval guide ring, never block
+    // the shutter. Straight about |yaw| <= 8, left / right about 12..30.
     static let straightMaxYaw = 8.0
-    /// Left / right: a small turn, |yaw| 12..30 toward that side.
     static let turnMinYaw = 12.0
     static let turnMaxYaw = 30.0
 
-    /// Does a head angle fit the asked pose (shutter enabled)? `side`: -1
-    /// subject's left, +1 right, 0 none. Old more_* keys use the side window.
-    static func shutterFits(pose: String?, absYaw yaw: Double, side: Int, ease: Double = 0) -> Bool {
-        let yaw = abs(yaw)
-        switch normalized(pose) {
-        case "straight": return yaw <= straightMaxYaw
-        case "slight_left": return side < 0 && yaw >= turnMinYaw && yaw <= turnMaxYaw
-        case "slight_right": return side > 0 && yaw >= turnMinYaw && yaw <= turnMaxYaw
-        case "more_left", "more_right":
-            let window = sideWindow(ease: ease)
-            let wanted = normalized(pose) == "more_left" ? -1 : 1
-            return side == wanted && yaw >= window.min && yaw <= window.max
-        default: return false
-        }
-    }
-
-    /// Which way to guide the head for the asked pose: "less", "more",
-    /// "other" (turned to the wrong side) or nil when the angle fits.
-    static func shutterTurnHint(pose: String?, absYaw yaw: Double, side: Int, ease: Double = 0) -> String? {
-        let yaw = abs(yaw)
-        if shutterFits(pose: pose, absYaw: yaw, side: side, ease: ease) { return nil }
-        let key = normalized(pose)
-        if key == "straight" { return "less" }
-        let wanted = key.hasSuffix("_left") ? -1 : 1
-        if side == -wanted && yaw > straightMaxYaw { return "other" }
-        let (lo, hi) = isSidePose(key) ? sideWindow(ease: ease) : (turnMinYaw, turnMaxYaw)
-        if yaw < lo { return "more" }
-        if yaw > hi { return "less" }
-        return nil
-    }
-
-    /// Turned beyond the shutter window, or turned with the eyes / nose no
-    /// longer both visible: "turn less".
-    static func shutterNeedsTurnLess(absYaw: Double, landmarksOK: Bool, noseBetweenEyes: Bool) -> Bool {
-        let yaw = abs(absYaw)
-        if yaw > turnMaxYaw { return true }
-        return yaw > straightMaxYaw && (!landmarksOK || !noseBetweenEyes)
-    }
+    /// 11 Dec: the shutter works whenever a face is visible in the live frame,
+    /// at any head angle; no framing, eyes, light, sharpness or stillness rule.
+    static func shutterEnabled(faceCount: Int) -> Bool { faceCount > 0 }
 
     /// Pose keys a saved-photos screen shows: the three capture poses, plus an
     /// old more_* pose only while a saved photo of it exists (guided order).
