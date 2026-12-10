@@ -8,11 +8,9 @@ final class LensCaptureModel {
     var snapshot = LensEngineSnapshot()
     var camera: LensFaceEngine.CameraState = .starting
     var flashTick = 0
-    var targetSince = Date()
     /** Back camera by default (an admin photographs the staff member). */
     var usingFront = false
     @ObservationIgnored private(set) var engine: LensFaceEngine! = nil
-    @ObservationIgnored private var lastTarget: LensPose?
 
     init() {
         engine = LensFaceEngine(
@@ -26,14 +24,16 @@ final class LensCaptureModel {
         engine.switchCamera(toFront: usingFront)
     }
 
+    /// Shutter tap: the engine takes the best recent good frame of the pose.
+    func shoot() {
+        guard snapshot.ready else { return }
+        engine.shoot()
+    }
+
     private func apply(_ new: LensEngineSnapshot) {
         if let pose = new.justCaptured, snapshot.captured[pose] == nil {
             flashTick += 1
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-        }
-        if new.target != lastTarget {
-            lastTarget = new.target
-            targetSince = Date()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         }
         snapshot = new
     }
@@ -42,9 +42,7 @@ final class LensCaptureModel {
 struct LensCaptureView: View {
     let staffName: String
     let targets: [LensPose]
-    /// Optional poses may skip themselves (off for a single-photo retake).
-    var allowSkip = true
-    /// Self-enrollment: start on the front camera (the staff member records themselves).
+    /// Self-enrollment: start on the front camera (the staff member photographs themselves).
     var startFront = false
     let onDone: ([LensPose: LensShot]) -> Void
     let onCancel: () -> Void
@@ -52,10 +50,6 @@ struct LensCaptureView: View {
     @State private var model = LensCaptureModel()
     @State private var flashOpacity = 0.0
     @State private var arrowPhase = false
-
-    private var requiredDone: Bool {
-        targets.filter(\.isRequired).allSatisfy { model.snapshot.captured[$0] != nil }
-    }
 
     var body: some View {
         ZStack {
@@ -66,7 +60,7 @@ struct LensCaptureView: View {
                 cameraMessage(
                     icon: "camera.fill",
                     title: "Camera access is off",
-                    detail: "Allow camera access in Settings to record the face photos.",
+                    detail: "Allow camera access in Settings to take the face photos.",
                     showSettings: true
                 )
             case .unavailable:
@@ -106,12 +100,6 @@ struct LensCaptureView: View {
         }
         .onChange(of: model.snapshot.isFinished) { _, finished in
             if finished { onDone(model.snapshot.captured) }
-        }
-        .task(id: model.snapshot.target) {
-            // Optional poses skip themselves if they don't come.
-            guard allowSkip, let target = model.snapshot.target, !target.isRequired else { return }
-            try? await Task.sleep(for: .seconds(12))
-            if model.snapshot.target == target { model.engine.skip(target) }
         }
     }
 
@@ -153,7 +141,15 @@ struct LensCaptureView: View {
 
     private var bottomPanel: some View {
         VStack(spacing: 12) {
-            if let hint = model.snapshot.hint {
+            if model.snapshot.ready {
+                Label("Ready – tap to take the photo", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(hex: 0x16A34A), in: Capsule())
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            } else if let hint = model.snapshot.hint {
                 Label(hint.text, systemImage: "exclamationmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color(hex: 0x1F2937))
@@ -175,23 +171,7 @@ struct LensCaptureView: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                if allowSkip, let target = model.snapshot.target, !target.isRequired, requiredDone {
-                    Button("Skip \(target.title.lowercased())") { model.engine.skip(target) }
-                        .buttonStyle(.mconnect(.secondary, compact: true))
-                        .environment(\.colorScheme, .dark)
-                }
-                if requiredDone && !model.snapshot.isFinished && targets.count > 1 {
-                    Button("Use these photos") { model.engine.finishNow() }
-                        .buttonStyle(.mconnect(.primary, compact: true))
-                } else if !requiredDone && !model.snapshot.captured.isEmpty && !model.snapshot.isFinished && targets.count > 1 {
-                    // Same as Android: review from the first photo.
-                    Button("Review photos") { model.engine.reviewNow() }
-                        .buttonStyle(.mconnect(.secondary, compact: true))
-                        .environment(\.colorScheme, .dark)
-                }
-            }
-            .frame(minHeight: 36)
+            shutterButton
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
@@ -202,14 +182,40 @@ struct LensCaptureView: View {
                 .ignoresSafeArea()
         )
         .animation(.easeOut(duration: 0.2), value: model.snapshot.hint)
+        .animation(.easeOut(duration: 0.2), value: model.snapshot.ready)
+    }
+
+    /// Big round shutter: grey and disabled until the live frame passes every
+    /// check for the current pose, then the brand colour.
+    private var shutterButton: some View {
+        let ready = model.snapshot.ready && !model.snapshot.isFinished
+        return Button { model.shoot() } label: {
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(ready ? 1 : 0.5), lineWidth: 4)
+                    .frame(width: 78, height: 78)
+                Circle()
+                    .fill(ready ? MconnectButtonStyle.primaryColor : Color(hex: 0x6B7280))
+                    .frame(width: 64, height: 64)
+                Image(systemName: "camera.fill")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(.white.opacity(ready ? 1 : 0.6))
+            }
+            .scaleEffect(ready ? 1 : 0.94)
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: ready)
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .padding(.top, 4)
+        .accessibilityLabel("Take photo")
+        .accessibilityHint(ready ? "Takes the \(model.snapshot.target?.title.lowercased() ?? "") photo" : "Not ready yet")
     }
 
     private func poseChip(_ pose: LensPose) -> some View {
         let done = model.snapshot.captured[pose] != nil
-        let skipped = model.snapshot.skipped.contains(pose)
         let current = model.snapshot.target == pose
         return VStack(spacing: 4) {
-            Image(systemName: done ? "checkmark.circle.fill" : (skipped ? "minus.circle" : icon(for: pose)))
+            Image(systemName: done ? "checkmark.circle.fill" : icon(for: pose))
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(done ? Color(hex: 0x22C55E) : (current ? .white : .white.opacity(0.45)))
             Text(pose.title)
@@ -234,19 +240,18 @@ struct LensCaptureView: View {
     private var instruction: String {
         if model.snapshot.isFinished { return "All set" }
         guard let target = model.snapshot.target else { return "Look at the camera" }
-        if model.snapshot.holdPose == target { return "Hold still…" }
         switch target {
         case .straight: return "Look straight at the camera"
-        case .slightLeft: return "Slowly turn your head a little to your left"
-        case .moreLeft: return "Turn a bit more to your left"
-        case .slightRight: return "Now slowly turn a little to your right"
-        case .moreRight: return "Turn a bit more to your right"
+        case .slightLeft: return "Turn your head a little to the left"
+        case .moreLeft: return "Turn your head more to the left"
+        case .slightRight: return "Turn your head a little to the right"
+        case .moreRight: return "Turn your head more to the right"
         }
     }
 
     @ViewBuilder
     private func turnArrow(oval: CGRect) -> some View {
-        if let target = model.snapshot.target, target.side != 0, model.snapshot.holdPose != target {
+        if let target = model.snapshot.target, target.side != 0, !model.snapshot.ready {
             // Front preview is mirrored (subject's left = screen left); the back
             // camera's isn't (subject's left = screen right).
             let left = model.usingFront ? target.side < 0 : target.side > 0
@@ -301,8 +306,9 @@ struct LensCaptureView: View {
     }
 }
 
-/// Oval guide: five arcs (top = straight, sides = turns) that fill as each
-/// pose is captured; the target arc pulses and fills with the hold progress.
+/// Oval guide: an arc per pose (top = straight, sides = left / right) that
+/// fills as each photo is taken; the target arc fills as the head reaches the
+/// pose and turns green when the shutter is ready.
 private struct LensPoseRing: View {
     let snapshot: LensEngineSnapshot
     let targets: [LensPose]
@@ -313,10 +319,9 @@ private struct LensPoseRing: View {
 
     var body: some View {
         ZStack {
-            ForEach(LensPose.guidedOrder) { pose in
+            ForEach(LensPose.guidedOrder.filter { LensPose.captureOrder.contains($0) || targets.contains($0) }) { pose in
                 let range = arc(pose)
                 let done = snapshot.captured[pose] != nil
-                let skipped = snapshot.skipped.contains(pose)
                 let isTarget = snapshot.target == pose
                 let inPlay = targets.contains(pose)
                 EllipseArc(start: range.0, end: range.1)
@@ -325,12 +330,9 @@ private struct LensPoseRing: View {
                     EllipseArc(start: range.0, end: range.1)
                         .stroke(Color(hex: 0x22C55E), style: StrokeStyle(lineWidth: 7, lineCap: .round))
                         .transition(.opacity)
-                } else if skipped {
-                    EllipseArc(start: range.0, end: range.1)
-                        .stroke(Color.white.opacity(0.15), style: StrokeStyle(lineWidth: 7, lineCap: .round, dash: [4, 6]))
                 } else if isTarget {
                     // Progress bar for the asked-for pose: fills as the head turns
-                    // toward it (0..0.75), then through the still hold (0.75..1).
+                    // toward it (0..0.75); full and green once the shutter is ready.
                     let p = progress(for: pose)
                     let span = filledRange(range, p)
                     EllipseArc(start: span.0, end: span.1)
@@ -351,18 +353,19 @@ private struct LensPoseRing: View {
 
     /// 0..1 progress toward `pose` from the live yaw (signed: negative = subject's left).
     private func progress(for pose: LensPose) -> Double {
-        if snapshot.holdPose == pose { return 0.75 + 0.25 * snapshot.holdProgress }
+        if snapshot.ready && snapshot.target == pose { return 1 }
         guard snapshot.faceFound else { return 0 }
         let yaw = snapshot.yaw
         let turn: Double
         if pose.side == 0 {
             let a = abs(yaw)
-            turn = a <= 5 ? 1 : max(0, 1 - (a - 5) / 20)
+            let limit = LensSelfEnrollRules.straightMaxYaw
+            turn = a <= limit ? 1 : max(0, 1 - (a - limit) / 20)
         } else {
             let toward = pose.side < 0 ? -yaw : yaw
             let side = LensSideEase.shared.window
-            let lo: Double = pose.idealYaw > 30 ? side.min : LensSelfEnrollRules.slightWindowMinYaw
-            let hi: Double = pose.idealYaw > 30 ? side.max : LensSelfEnrollRules.slightWindowMaxYaw
+            let lo: Double = pose.idealYaw > 30 ? side.min : LensSelfEnrollRules.turnMinYaw
+            let hi: Double = pose.idealYaw > 30 ? side.max : LensSelfEnrollRules.turnMaxYaw
             if toward <= 0 { turn = 0 }
             else if toward < lo { turn = toward / lo }
             else if toward <= hi { turn = 1 }

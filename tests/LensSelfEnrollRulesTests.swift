@@ -58,10 +58,42 @@ struct LensSelfEnrollRulesTests {
         check(R.gateTitle(task: "enroll") == "Enroll your face" && R.gateTitle(task: "reenroll") == "Re-enroll your face", "gate titles")
         check(R.gateHelpLine.contains("Apps → HR → Lens"), "help line")
 
-        // 8 Dec: all five angles mandatory; a full head turn skips nothing.
-        check(R.fullSessionPoses() == ["straight", "slight_left", "more_left", "slight_right", "more_right"], "full session = all five")
+        // 10 Dec: 3 shutter photos (straight, left, right), all mandatory.
+        check(R.fullSessionPoses() == ["straight", "slight_left", "slight_right"], "full session = straight, left, right")
         check(R.fullSessionSkipped().isEmpty, "nothing skipped")
-        check(R.requiredPoseKeys == Set(R.poseKeys), "all five required")
+        check(R.requiredPoseKeys == Set(R.capturePoseKeys), "all three required")
+        check(!R.requiredPoseKeys.contains("more_left") && !R.requiredPoseKeys.contains("more_right"), "more_* never asked")
+
+        // Shutter angles: straight |yaw| <= 8; left / right 12..30 toward that side.
+        check(R.shutterFits(pose: "straight", absYaw: 0, side: 0), "straight centre")
+        check(R.shutterFits(pose: "straight", absYaw: 8, side: -1), "straight edge 8, side ignored")
+        check(!R.shutterFits(pose: "straight", absYaw: 8.5, side: 1), "straight past 8")
+        check(R.shutterFits(pose: "slight_left", absYaw: 12, side: -1), "left from 12")
+        check(R.shutterFits(pose: "slight_left", absYaw: 30, side: -1), "left up to 30")
+        check(!R.shutterFits(pose: "slight_left", absYaw: 11.9, side: -1), "left below 12")
+        check(!R.shutterFits(pose: "slight_left", absYaw: 30.5, side: -1), "left past 30")
+        check(!R.shutterFits(pose: "slight_left", absYaw: 20, side: 1), "left needs the left side")
+        check(R.shutterFits(pose: "slight_right", absYaw: 20, side: 1), "right 20")
+        check(!R.shutterFits(pose: "slight_right", absYaw: 20, side: -1), "right needs the right side")
+        check(!R.shutterFits(pose: "slight_right", absYaw: 20, side: 0), "no side, no turn")
+        check(!R.shutterFits(pose: "bogus", absYaw: 0, side: 0), "unknown pose")
+        check(R.shutterFits(pose: "more_left", absYaw: 30, side: -1, ease: 0), "old more_left keeps the side window")
+        check(R.shutterTurnHint(pose: "straight", absYaw: 3, side: 1) == nil, "straight fits: no hint")
+        check(R.shutterTurnHint(pose: "straight", absYaw: 15, side: 1) == "less", "straight turned: less")
+        check(R.shutterTurnHint(pose: "slight_left", absYaw: 5, side: 0) == "more", "left from straight: more")
+        check(R.shutterTurnHint(pose: "slight_left", absYaw: 20, side: 1) == "other", "left turned right: other way")
+        check(R.shutterTurnHint(pose: "slight_right", absYaw: 35, side: 1) == "less", "right too far: less")
+        check(R.shutterTurnHint(pose: "slight_right", absYaw: 18, side: 1) == nil, "right fits")
+        check(R.shutterNeedsTurnLess(absYaw: 31, landmarksOK: true, noseBetweenEyes: true), "past 30: turn less")
+        check(R.shutterNeedsTurnLess(absYaw: 20, landmarksOK: false, noseBetweenEyes: false), "turned, no landmarks: turn less")
+        check(R.shutterNeedsTurnLess(absYaw: 20, landmarksOK: true, noseBetweenEyes: false), "turned, nose outside eyes: turn less")
+        check(!R.shutterNeedsTurnLess(absYaw: 20, landmarksOK: true, noseBetweenEyes: true), "good small turn")
+        check(!R.shutterNeedsTurnLess(absYaw: 5, landmarksOK: false, noseBetweenEyes: false), "straight: not this rule")
+
+        // Saved photos: three capture poses, old more_* only while a photo exists.
+        check(R.displayPoseKeys(savedPoses: []) == ["straight", "slight_left", "slight_right"], "new: three slots")
+        check(R.displayPoseKeys(savedPoses: ["more_right", nil, " More_Left "]) == R.poseKeys, "old five-photo enrollment shows all")
+        check(R.capturablePoses(["more_left", "slight_right", "straight"]) == ["straight", "slight_right"], "never capture more_*")
         // Single retake refused: never "Not enrolled"; side views read like any required pose.
         check(R.retakeRefusedTitle == "This photo could not be used", "refused title")
         for pose in R.poseKeys {
@@ -122,11 +154,13 @@ struct LensSelfEnrollRulesTests {
         check(!R.isPhotoRefusal(code: "LENS_NOT_READY", failedCodes: []), "busy is not a refusal")
         check(!R.isPhotoRefusal(code: "FACE_MATCHES_ANOTHER_PERSON", failedCodes: []), "contact-admin is not a refusal")
 
-        // Manager captures grid: every slot offers Capture / Retake again.
-        for pose in R.poseKeys {
+        // Manager captures grid: the three capture slots offer Capture / Retake;
+        // an old more_* photo is delete-only.
+        for pose in R.capturePoseKeys {
             check(R.managerCanRetake(pose: pose, hasPhoto: false), "\(pose) empty: Capture")
             check(R.managerCanRetake(pose: pose, hasPhoto: true), "\(pose) with photo: Retake")
         }
+        check(!R.managerCanRetake(pose: "more_left", hasPhoto: true), "old more_left: no retake")
 
         // Approver's strip: guided order, one per pose (newest first), highlight / dim.
         let caps: [String?] = ["slight_right", "straight", "bogus", nil, "straight", "more_left"]
@@ -183,7 +217,11 @@ struct LensSelfEnrollRulesTests {
         check(R.retakeablePoses(grant: nil).isEmpty, "no grant")
         check(R.canSelfRetake(pose: "straight", grant: some), "granted pose")
         check(!R.canSelfRetake(pose: "slight_left", grant: some), "not granted pose")
-        check(R.canSelfRetake(pose: "more_left", grant: all), "all grant allows any pose")
+        check(R.canSelfRetake(pose: "slight_left", grant: all), "all grant allows the capture poses")
+        check(!R.canSelfRetake(pose: "more_left", grant: all), "never an old more_* pose")
+        check(R.retakeablePoses(grant: LensGrantFacts(all: false, poses: ["more_left", "straight"])) == ["straight"], "grant drops more_*")
+        check(R.gateAction(task: "reenroll", grant: LensGrantFacts(all: false, poses: ["more_right"]), loaded: true) == .contactAdmin,
+              "only more_* granted: ask the admin")
         check(!R.canSelfRetake(pose: "straight", grant: nil), "no grant no retake")
         // Partial grant whose poses are all unknown offers nothing (server would refuse).
         a = R.selfActions(task: "reenroll", grant: LensGrantFacts(all: false, poses: []), request: nil, hasPhotosOrEnrollment: true)
@@ -221,7 +259,8 @@ struct LensSelfEnrollRulesTests {
 
         // Summaries and titles.
         check(R.posesSummary(all: true, poses: ["straight"]) == "All photos", "all summary")
-        check(R.posesSummary(all: false, poses: ["more_right", "slight_left"]) == "Slight left, More right", "pose summary")
+        check(R.posesSummary(all: false, poses: ["more_right", "slight_left"]) == "Left, More right", "pose summary")
+        check(R.poseTitle("slight_left") == "Left" && R.poseTitle("slight_right") == "Right", "left / right titles")
         check(R.posesSummary(all: false, poses: []) == "No photos", "empty summary")
         check(R.poseTitle("more_left") == "More left", "pose title")
 
@@ -234,7 +273,8 @@ struct LensSelfEnrollRulesTests {
 
         // Cache keys are per staff member.
         check(R.supportedCacheKey(staffId: "j9") != R.supportedCacheKey(staffId: "k1"), "per staff cache")
-        check(R.poseKeys.count == 5 && R.requiredPoseKeys.count == 5, "pose table")
+        check(R.poseKeys.count == 5 && R.capturePoseKeys.count == 3 && R.requiredPoseKeys.count == 3, "pose table")
+        check(R.homeCardSubtitle(task: "enroll").contains("take 3 photos (straight, left and right)"), "home card copy")
 
         print("Lens self-enroll rules (\(count) checks): manager gate, Home task, self actions, request validation: passed")
     }

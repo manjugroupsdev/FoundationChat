@@ -4,8 +4,8 @@ import UIKit
 /// Apps → HR → Lens Enrollment. Lens managers (super admins and the explicit
 /// `lens.reenroll` grant), plus legacy `lens.enroll` holders until
 /// /api/lens/me is deployed (the server enforces the same rule). Pick a
-/// staff member, record the guided head turn, review the auto-captured photos
-/// and upload them. Once GET /api/lens/me is deployed, managers also get
+/// staff member, take 3 photos with the shutter (straight, left and right),
+/// review them and upload them. Once GET /api/lens/me is deployed, managers also get
 /// re-enroll chips, a multi-select (enable / turn off re-enroll) and the
 /// request queue.
 struct LensEnrollmentView: View {
@@ -419,7 +419,6 @@ struct LensEnrollmentFlowView: View {
                 LensCaptureView(
                     staffName: staff.displayName,
                     targets: targets,
-                    allowSkip: single == nil,
                     startFront: selfService,
                     onDone: { captured in
                         if single == nil && targets == Self.fullSessionTargets {
@@ -431,7 +430,7 @@ struct LensEnrollmentFlowView: View {
                     },
                     onCancel: {
                         // Cancelling a retake goes back to review; cancelling
-                        // the first recording closes the flow.
+                        // the first session closes the flow.
                         if shots.isEmpty { close() } else { phase = .review }
                     }
                 )
@@ -461,14 +460,13 @@ struct LensEnrollmentFlowView: View {
 
     private var requiredMissing: [LensPose] {
         if let single { return shots[single] == nil ? [single] : [] }
-        return LensPose.guidedOrder.filter { $0.isRequired && shots[$0] == nil }
+        return LensPose.captureOrder.filter { $0.isRequired && shots[$0] == nil }
     }
 
-    /// Poses on the review screen: all of them, or the one being retaken.
-    private var reviewPoses: [LensPose] { single.map { [$0] } ?? LensPose.guidedOrder }
+    /// Poses on the review screen: straight, left, right, or the one being retaken.
+    private var reviewPoses: [LensPose] { single.map { [$0] } ?? LensPose.captureOrder }
 
-    /// A fresh full head turn asks only for the required angles; the extreme
-    /// side views start skipped (capturable by hand on the review screen).
+    /// A fresh session asks for the 3 photos: straight, left, right.
     static var fullSessionTargets: [LensPose] {
         LensSelfEnrollRules.fullSessionPoses().compactMap(LensPose.init(rawValue:))
     }
@@ -528,7 +526,7 @@ struct LensEnrollmentFlowView: View {
                 .buttonStyle(.mconnect(.primary))
                 .disabled(!requiredMissing.isEmpty || phase == .uploading)
 
-                Button("Record again") {
+                Button("Take photos again") {
                     shots = [:]
                     phase = .capture(allTargets)
                 }
@@ -610,7 +608,7 @@ struct LensEnrollmentFlowView: View {
                 token: token, staffId: staff.staffId, replace: replace, photos: photos
             )
             didEnroll = result.addedSamples > 0
-            // Lens refused a side view: ease the side window for the next head turn.
+            // Lens refused an old side view: ease the side window for the next session.
             if LensSelfEnrollRules.refusedSideView(failedPoses: (result.failed ?? []).map(\.pose)) {
                 LensSideEase.shared.noteSideRefusal()
             }
@@ -649,7 +647,7 @@ struct LensEnrollmentFlowView: View {
 
     /// Success: enrolled (optional side views refused are "Not used (optional)",
     /// in secondary text). Partial: plain count, the REQUIRED angles Lens refused
-    /// and why, and the only main action is Record again (restarts the head turn).
+    /// and why, and the only main action is Take photos again (restarts the 3 photos).
     private func resultScreen(_ result: LensEnrollResult) -> some View {
         let outcome = uploadOutcome(of: result)
         let ok = outcome.isSuccess
@@ -691,7 +689,7 @@ struct LensEnrollmentFlowView: View {
                         if !selfService { replace = false }
                         phase = .capture(allTargets)
                     } label: {
-                        MconnectButtonLabel("Record again", systemImage: "arrow.counterclockwise")
+                        MconnectButtonLabel("Take photos again", systemImage: "arrow.counterclockwise")
                     }
                     .buttonStyle(.mconnect(.primary))
                 }
@@ -852,7 +850,7 @@ struct LensEnrollmentFlowView: View {
                     .buttonStyle(.mconnect(.danger))
                 }
                 if error?.asksForRetake == true {
-                    Button("Record again") {
+                    Button("Take photos again") {
                         shots = [:]
                         phase = .capture(allTargets)
                     }
@@ -1050,7 +1048,7 @@ struct LensCapturesView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(waiting > 0 ? Color(hex: 0xB45309) : Color.appSecondaryText)
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                    ForEach(LensPose.guidedOrder) { pose in
+                    ForEach(LensPose.displayed(savedPoses: captures.map(\.pose))) { pose in
                         card(pose)
                     }
                 }
@@ -1117,7 +1115,7 @@ struct LensCapturesView: View {
             return "In Lens: \(samples) photos for the cameras. None are saved on the profile; use Retake all to save new ones."
         }
         if samples > 0 { return "In Lens: \(samples) photos for the cameras" }
-        if captures.isEmpty && loaded { return "No saved photos. Record the head turn to enroll." }
+        if captures.isEmpty && loaded { return "No saved photos. Take 3 photos (straight, left and right) to enroll." }
         return "In Lens: \(captures.count) photos for the cameras"
     }
 

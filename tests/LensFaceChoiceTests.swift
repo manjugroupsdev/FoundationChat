@@ -73,38 +73,40 @@ struct LensFaceChoiceTests {
         check(box(0, 0, 10, 10).intersection(box(20, 20, 5, 5)) == nil, "no intersection")
         check(C.maskGray > 0.3 && C.maskGray < 0.7, "neutral gray")
 
-        // Upload outcome (8 Dec: all five angles mandatory, nothing optional).
+        // Upload outcome (10 Dec: 3 shutter photos, all mandatory, nothing optional).
         typealias O = LensUploadOutcome
-        let all5 = ["straight", "slight_left", "more_left", "slight_right", "more_right"]
-        var o = O.evaluate(sentPoses: all5, accepted: 5, failed: [])
-        check(o.isSuccess && o.headline == "Enrolled", "all five accepted")
-        // A refused side view is now a required refusal: partial, Record again.
-        o = O.evaluate(sentPoses: all5, accepted: 4, needsRetake: false,
-                       failed: [(pose: "more_left", reason: "No face found.")])
-        check(!o.isSuccess && o.optionalRefused.isEmpty, "side view refused = partial")
-        check(o.requiredRefused.map(\.title) == ["More left"], "side view listed as required")
-        check(o.partialExplanation.contains("all five photos"), "needs all five")
-        check(o.partialExplanation.contains("Tap Record again"), "says Record again restarts")
+        let all3 = ["straight", "slight_left", "slight_right"]
+        var o = O.evaluate(sentPoses: all3, accepted: 3, failed: [])
+        check(o.isSuccess && o.headline == "Enrolled", "all three accepted")
+        // A refused left / right is a required refusal: partial, Take photos again.
+        o = O.evaluate(sentPoses: all3, accepted: 2, needsRetake: false,
+                       failed: [(pose: "slight_left", reason: "No face found.")])
+        check(!o.isSuccess && o.optionalRefused.isEmpty, "left refused = partial")
+        check(o.requiredRefused.map(\.title) == ["Left"], "left listed as required")
+        check(o.partialExplanation.contains("all 3 photos: straight, left and right"), "needs all three")
+        check(o.partialExplanation.contains("Tap Take photos again"), "says Take photos again")
         // Required angles refused: guided order, plain headline.
-        o = O.evaluate(sentPoses: all5, accepted: 3, needsRetake: false,
+        o = O.evaluate(sentPoses: all3, accepted: 1, needsRetake: false,
                        failed: [(pose: "slight_right", reason: "Too blurred."), (pose: "straight", reason: "Face too small.")])
         check(!o.isSuccess, "required refused = partial")
-        check(o.requiredRefused.map(\.title) == ["Straight", "Slight right"], "required order")
-        check(o.headline == "Only 3 of 5 photos were accepted", "headline")
-        check(o.partialExplanation.contains("straight, slight right photos"), "names the refused angles")
-        // Fewer than five accepted, nothing listed: partial.
-        o = O.evaluate(sentPoses: all5, accepted: 4, failed: [])
+        check(o.requiredRefused.map(\.title) == ["Straight", "Right"], "required order")
+        check(o.headline == "Only 1 of 3 photos were accepted", "headline")
+        check(o.partialExplanation.contains("straight, right photos"), "names the refused angles")
+        // Fewer than three accepted, nothing listed: partial.
+        o = O.evaluate(sentPoses: all3, accepted: 2, failed: [])
         check(!o.isSuccess && o.requiredRefused.isEmpty, "too few accepted")
-        // Only three sent (old required-only session): not enough.
-        o = O.evaluate(sentPoses: ["straight", "slight_left", "slight_right"], accepted: 3, failed: [])
-        check(!o.isSuccess, "three photos no longer enough")
+        // Only two sent: not enough.
+        o = O.evaluate(sentPoses: ["straight", "slight_left"], accepted: 2, failed: [])
+        check(!o.isSuccess, "two photos not enough")
+        // Old more_* titles still read for refusals.
+        check(O.title("more_left") == "More left", "old pose title")
         // Server needsRetake with no refusals: partial.
-        o = O.evaluate(sentPoses: all5, accepted: 5, needsRetake: true, failed: [])
+        o = O.evaluate(sentPoses: all3, accepted: 3, needsRetake: true, failed: [])
         check(!o.isSuccess, "needsRetake honoured")
         // Unknown pose refusal counts as required; blank reason gets a sentence.
-        o = O.evaluate(sentPoses: all5, accepted: 4, failed: [(pose: nil, reason: "  ")])
+        o = O.evaluate(sentPoses: all3, accepted: 2, failed: [(pose: nil, reason: "  ")])
         check(!o.isSuccess && o.requiredRefused.first?.title == "Photo" && !(o.requiredRefused.first?.reason.isEmpty ?? true), "unknown pose")
-        check(O.optionalPoses.isEmpty && O.requiredPoses.count == 5 && O.minAccepted == 5, "all five mandatory")
+        check(O.optionalPoses.isEmpty && O.requiredPoses == Set(all3) && O.minAccepted == 3, "all three mandatory")
 
         print("Lens face choice + upload outcome (\(count) checks): main face, ignored background faces, crop masks, partial vs optional: passed")
     }

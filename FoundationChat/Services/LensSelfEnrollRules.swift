@@ -36,9 +36,9 @@ nonisolated struct LensRequestFacts: Equatable, Sendable {
 
 /// What "My face enrollment" offers the signed-in staff member.
 nonisolated struct LensSelfActions: Equatable, Sendable {
-    /// First enrollment: full guided head turn, replace = false.
+    /// First enrollment: take the 3 photos, replace = false.
     var canEnrollFirst = false
-    /// Open grant for all photos: full head turn, replace = true.
+    /// Open grant for all photos: take the 3 photos, replace = true.
     var canReenrollAll = false
     /// Open grant for some poses: single-pose retake of these (guided order).
     var retakePoses: [String] = []
@@ -54,9 +54,9 @@ nonisolated struct LensSelfActions: Equatable, Sendable {
 nonisolated enum LensGateAction: Equatable, Sendable {
     /// Cached task; /me details not in yet (button waits).
     case loading
-    /// First enrollment: full guided head turn, replace = false.
+    /// First enrollment: take the 3 photos, replace = false.
     case enrollFull
-    /// Grant for all photos: full head turn, replace = true.
+    /// Grant for all photos: take the 3 photos, replace = true.
     case reenrollAll
     /// Grant for some poses: Capture / Retake each (single-pose path).
     case retakePoses([String])
@@ -114,10 +114,73 @@ nonisolated enum LensRequestValidation: Equatable, Sendable {
 }
 
 nonisolated enum LensSelfEnrollRules {
-    /// §7 pose keys in the guided order (straight, left, right).
+    /// §7 pose keys the server knows, in the guided order. The more_* keys stay
+    /// only so old five-photo enrollments still show and delete; new captures
+    /// never ask for them.
     static let poseKeys = ["straight", "slight_left", "more_left", "slight_right", "more_right"]
-    /// 8 Dec: all five angles are mandatory.
-    static let requiredPoseKeys: Set<String> = ["straight", "slight_left", "more_left", "slight_right", "more_right"]
+    /// 10 Dec: the person takes 3 photos with the shutter: straight, left
+    /// (sent as slight_left) and right (sent as slight_right).
+    static let capturePoseKeys = ["straight", "slight_left", "slight_right"]
+    /// All three are mandatory.
+    static let requiredPoseKeys: Set<String> = ["straight", "slight_left", "slight_right"]
+
+    // Shutter angle windows (|yaw| degrees as the engine reads it).
+    /// Straight: |yaw| <= 8.
+    static let straightMaxYaw = 8.0
+    /// Left / right: a small turn, |yaw| 12..30 toward that side.
+    static let turnMinYaw = 12.0
+    static let turnMaxYaw = 30.0
+
+    /// Does a head angle fit the asked pose (shutter enabled)? `side`: -1
+    /// subject's left, +1 right, 0 none. Old more_* keys use the side window.
+    static func shutterFits(pose: String?, absYaw yaw: Double, side: Int, ease: Double = 0) -> Bool {
+        let yaw = abs(yaw)
+        switch normalized(pose) {
+        case "straight": return yaw <= straightMaxYaw
+        case "slight_left": return side < 0 && yaw >= turnMinYaw && yaw <= turnMaxYaw
+        case "slight_right": return side > 0 && yaw >= turnMinYaw && yaw <= turnMaxYaw
+        case "more_left", "more_right":
+            let window = sideWindow(ease: ease)
+            let wanted = normalized(pose) == "more_left" ? -1 : 1
+            return side == wanted && yaw >= window.min && yaw <= window.max
+        default: return false
+        }
+    }
+
+    /// Which way to guide the head for the asked pose: "less", "more",
+    /// "other" (turned to the wrong side) or nil when the angle fits.
+    static func shutterTurnHint(pose: String?, absYaw yaw: Double, side: Int, ease: Double = 0) -> String? {
+        let yaw = abs(yaw)
+        if shutterFits(pose: pose, absYaw: yaw, side: side, ease: ease) { return nil }
+        let key = normalized(pose)
+        if key == "straight" { return "less" }
+        let wanted = key.hasSuffix("_left") ? -1 : 1
+        if side == -wanted && yaw > straightMaxYaw { return "other" }
+        let (lo, hi) = isSidePose(key) ? sideWindow(ease: ease) : (turnMinYaw, turnMaxYaw)
+        if yaw < lo { return "more" }
+        if yaw > hi { return "less" }
+        return nil
+    }
+
+    /// Turned beyond the shutter window, or turned with the eyes / nose no
+    /// longer both visible: "turn less".
+    static func shutterNeedsTurnLess(absYaw: Double, landmarksOK: Bool, noseBetweenEyes: Bool) -> Bool {
+        let yaw = abs(absYaw)
+        if yaw > turnMaxYaw { return true }
+        return yaw > straightMaxYaw && (!landmarksOK || !noseBetweenEyes)
+    }
+
+    /// Pose keys a saved-photos screen shows: the three capture poses, plus an
+    /// old more_* pose only while a saved photo of it exists (guided order).
+    static func displayPoseKeys(savedPoses: [String?]) -> [String] {
+        let saved = Set(savedPoses.map { normalized($0) })
+        return poseKeys.filter { capturePoseKeys.contains($0) || saved.contains($0) }
+    }
+
+    /// Known capture poses only (never the old more_* keys), guided order.
+    static func capturablePoses(_ poses: [String]) -> [String] {
+        orderedPoses(poses).filter { capturePoseKeys.contains($0) }
+    }
 
     // Capture angle windows (8 Dec final, Android parity after the K13 test:
     // Lens answers NO_FACE for deep 3/4 turns, so side views capture small).
@@ -244,7 +307,7 @@ nonisolated enum LensSelfEnrollRules {
     static func homeCardSubtitle(task raw: String?) -> String {
         task(raw) == "reenroll"
             ? "Your manager enabled a re-enroll. Retake your face photos so the cameras keep recognising you."
-            : "One-time task: record a short head turn so the office cameras can recognise you."
+            : "One-time task: take 3 photos (straight, left and right) so the office cameras can recognise you."
     }
 
     static func isHomeCardVisible(supported: Bool, task raw: String?) -> Bool {
@@ -276,7 +339,7 @@ nonisolated enum LensSelfEnrollRules {
         guard loaded else { return .loading }
         if let grant {
             if grant.all { return .reenrollAll }
-            let poses = orderedPoses(grant.poses)
+            let poses = capturablePoses(grant.poses)
             return poses.isEmpty ? .contactAdmin : .retakePoses(poses)
         }
         switch task(raw) {
@@ -300,21 +363,23 @@ nonisolated enum LensSelfEnrollRules {
 
     // MARK: Capture session targets
 
-    /// 8 Dec: all five angles are mandatory, so a full head turn (and Record
+    /// All three photos are mandatory, so a full session (and Take photos
     /// again) skips nothing. Kept as a named rule so the policy is in one place.
     static let optionalPosesSkippedByDefault: Set<String> = []
 
-    /// Poses a fresh full head turn asks for, guided order.
+    /// Poses a fresh full session asks for: straight, left, right.
     static func fullSessionPoses() -> [String] {
-        poseKeys.filter { !optionalPosesSkippedByDefault.contains($0) }
+        capturePoseKeys.filter { !optionalPosesSkippedByDefault.contains($0) }
     }
 
     /// Poses already skipped when a full session starts.
     static func fullSessionSkipped() -> Set<String> { optionalPosesSkippedByDefault }
 
-    /// Manager captures grid: every pose is mandatory (8 Dec), so every slot
-    /// offers Capture (empty) or Retake (has a photo).
-    static func managerCanRetake(pose: String, hasPhoto: Bool) -> Bool { true }
+    /// Manager captures grid: the three capture poses offer Capture (empty) or
+    /// Retake (has a photo); an old more_* photo can only be deleted.
+    static func managerCanRetake(pose: String, hasPhoto: Bool) -> Bool {
+        capturePoseKeys.contains(normalized(pose))
+    }
 
     // MARK: Single-photo retake refused by Lens
 
@@ -371,15 +436,15 @@ nonisolated enum LensSelfEnrollRules {
     }
 
     /// The poses an open grant lets the staff member retake one by one.
-    /// An all-photos grant is a full head turn instead, so none here.
+    /// An all-photos grant is a full session instead, so none here.
     static func retakeablePoses(grant: LensGrantFacts?) -> [String] {
         guard let grant, !grant.all else { return [] }
-        return orderedPoses(grant.poses)
+        return capturablePoses(grant.poses)
     }
 
     static func canSelfRetake(pose: String, grant: LensGrantFacts?) -> Bool {
         guard let grant else { return false }
-        if grant.all { return poseKeys.contains(normalized(pose)) }
+        if grant.all { return capturePoseKeys.contains(normalized(pose)) }
         return retakeablePoses(grant: grant).contains(normalized(pose))
     }
 
@@ -432,7 +497,7 @@ nonisolated enum LensSelfEnrollRules {
         maxReasonLength - reason.trimmingCharacters(in: .whitespacesAndNewlines).count
     }
 
-    /// "All photos" or the pose names, e.g. "Straight, Slight left".
+    /// "All photos" or the pose names, e.g. "Straight, Left".
     static func posesSummary(all: Bool, poses: [String]) -> String {
         if all { return "All photos" }
         let names = orderedPoses(poses).map(poseTitle)
@@ -442,9 +507,9 @@ nonisolated enum LensSelfEnrollRules {
     static func poseTitle(_ key: String) -> String {
         switch normalized(key) {
         case "straight": return "Straight"
-        case "slight_left": return "Slight left"
+        case "slight_left": return "Left"
         case "more_left": return "More left"
-        case "slight_right": return "Slight right"
+        case "slight_right": return "Right"
         case "more_right": return "More right"
         default: return key
         }
