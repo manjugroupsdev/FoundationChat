@@ -514,9 +514,9 @@ nonisolated enum LensMessages {
         case "FACE_DOES_NOT_MATCH_EXISTING_ENROLLMENT":
             return "These photos don't match this staff member's existing enrollment. Contact admin, or re-enroll with Replace."
         case "NO_USABLE_FACE":
-            return "None of the photos could be used. Record again in good light, facing the camera."
+            return "None of the photos could be used. Take the photos again in good light, facing the camera."
         case "PHOTOS_SHOW_DIFFERENT_PEOPLE":
-            return "The photos don't match each other. Record again, alone in the frame, turning only slightly."
+            return "The photos don't match each other. Take the photos again, alone in the frame, turning only slightly."
         case "NO_EMPLOYEE_CODE":
             return "This staff member has no employee code, so they can't be enrolled."
         case "STAFF_NOT_FOUND":

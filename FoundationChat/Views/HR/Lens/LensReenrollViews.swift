@@ -138,9 +138,10 @@ struct LensReenrollRequestSheet: View {
 
                     if !allPhotos {
                         VStack(spacing: 0) {
-                            ForEach(LensPose.guidedOrder) { pose in
+                            let poses = LensPose.displayed(savedPoses: captures.map(\.pose))
+                            ForEach(poses) { pose in
                                 poseRow(pose)
-                                if pose != LensPose.guidedOrder.last {
+                                if pose != poses.last {
                                     Divider().padding(.leading, 64)
                                 }
                             }

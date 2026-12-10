@@ -14,8 +14,10 @@ import Vision
 // rectangles (rev 3: continuous yaw / pitch / roll), landmarks (eyes, lips,
 // nose, pupils) and face-capture quality. A frame only counts when exactly one
 // face is level, eyes open, mouth closed, big enough, evenly lit, sharp and
-// STILL (motion detector over the last ~300 ms). For each pose bucket the best
-// still frame is kept; a bucket is done after a short steady hold.
+// STILL (motion detector over the last ~400 ms) at the asked pose's angle.
+// Nothing is captured automatically: while frames count the snapshot is
+// `ready` (shutter enabled) and the best recent good frame is kept; the
+// person's shutter tap (`shoot()`) turns that frame into the photo.
 //
 // Side comes from geometry, not the sign of Vision's yaw: in an unmirrored
 // image a head turned to the subject's left puts the nose right of the eye
@@ -30,20 +32,30 @@ nonisolated enum LensPose: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
-    /// The guided turn: centre, left, back to centre, right.
+    /// Every pose the server knows, guided order. The more_* poses are only
+    /// here so old five-photo enrollments still show and delete.
     static let guidedOrder: [LensPose] = [.straight, .slightLeft, .moreLeft, .slightRight, .moreRight]
+
+    /// What the shutter flow asks for: straight, left, right.
+    static let captureOrder: [LensPose] = LensSelfEnrollRules.capturePoseKeys.compactMap(LensPose.init(rawValue:))
+
+    /// Poses a saved-photos screen shows: the three capture poses, plus an
+    /// old more_* pose only while a saved photo of it exists.
+    static func displayed(savedPoses: [String?]) -> [LensPose] {
+        LensSelfEnrollRules.displayPoseKeys(savedPoses: savedPoses).compactMap(LensPose.init(rawValue:))
+    }
 
     var title: String {
         switch self {
         case .straight: return "Straight"
-        case .slightLeft: return "Slight left"
+        case .slightLeft: return "Left"
         case .moreLeft: return "More left"
-        case .slightRight: return "Slight right"
+        case .slightRight: return "Right"
         case .moreRight: return "More right"
         }
     }
 
-    /// 8 Dec: all five angles are mandatory (no skip, no "Optional" tag).
+    /// Straight, left and right are mandatory (no skip, no "Optional" tag).
     var isRequired: Bool { LensSelfEnrollRules.requiredPoseKeys.contains(rawValue) }
 
     /// -1 subject's left, +1 subject's right, 0 straight.
@@ -59,17 +71,15 @@ nonisolated enum LensPose: String, CaseIterable, Identifiable, Sendable {
     var idealYaw: Double {
         switch self {
         case .straight: return 0
-        case .slightLeft, .slightRight: return 22
+        case .slightLeft, .slightRight: return 20
         case .moreLeft, .moreRight: return LensSelfEnrollRules.sideTargetYaw
         }
     }
 
-    /// Angles (8 Dec final): straight within 5, slight 15..26, more 24..34 minus
-    /// the process-wide ease. The asked side view wins the overlap with slight
-    /// (LensSelfEnrollRules.poseFor).
-    static func bucket(yaw: Double, side: Int, asked: LensPose? = nil) -> LensPose? {
-        LensSelfEnrollRules.poseFor(absYaw: yaw, side: side, asked: asked?.rawValue, ease: LensSideEase.shared.degrees)
-            .flatMap(LensPose.init(rawValue:))
+    /// Shutter angles (10 Dec): straight |yaw| <= 8, left / right 12..30
+    /// toward that side (LensSelfEnrollRules.shutterFits).
+    func fits(yaw: Double, side: Int) -> Bool {
+        LensSelfEnrollRules.shutterFits(pose: rawValue, absYaw: yaw, side: side, ease: LensSideEase.shared.degrees)
     }
 }
 
@@ -112,10 +122,9 @@ nonisolated struct LensEngineSnapshot: Sendable {
     var hint: LensHint?
     var faceFound = false
     var yaw: Double = 0          // signed: negative = subject's left
-    var holdPose: LensPose?
-    var holdProgress: Double = 0
+    /// The live frame passes every check for the current pose: shutter enabled.
+    var ready = false
     var captured: [LensPose: LensShot] = [:]
-    var skipped: Set<LensPose> = []
     var justCaptured: LensPose?
     var isFinished = false
 }
@@ -132,7 +141,10 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
     // Stillness is time-based (two samples spanning the window), so a slow
     // Vision loop still reaches "still"; limits sit above detector jitter.
     private let stableWindow: Double = 0.40
-    private let holdDuration: Double = 0.50
+    /// The shutter stays enabled this long after the last good frame (no flicker).
+    private let readyGrace: Double = 0.35
+    /// A kept good frame older than this is replaced by the newest good one.
+    private let bestMaxAge: Double = 1.0
     private let maxAngleDrift: Double = 6.0
     private let maxCentreDrift: Double = 0.05
     private let minFaceWidthPx: Double = 120
@@ -145,17 +157,18 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
     private let minSharpness: Double = 12
 
     // State below is touched on videoQueue only.
-    private var targets: [LensPose] = LensPose.guidedOrder
+    private var targets: [LensPose] = LensPose.captureOrder
     private var captured: [LensPose: LensShot] = [:]
-    /// Signed yaw each captured pose was taken at (separation check).
-    private var capturedYaw: [LensPose: Double] = [:]
-    private var skipped: Set<LensPose> = []
     private var history: [(t: Double, yaw: Double, pitch: Double, roll: Double, cx: Double, cy: Double)] = []
-    private var holdPose: LensPose?
-    private var holdStart: Double = 0
-    /// Best frame of the current hold, with the face box (normalized, top-left origin) for the head crop.
-    /// `ignored`: small background faces (normalized, top-left) painted over in the crop.
-    private var holdBest: (score: Double, image: CGImage, widthPx: Int, face: CGRect, ignored: [CGRect], yaw: Double)?
+    /// Best recent good frame of the current pose, with the face box (normalized,
+    /// top-left origin) for the head crop. `ignored`: small background faces
+    /// (normalized, top-left) painted over in the crop. `t`: when it was seen.
+    private var readyBest: (pose: LensPose, score: Double, image: CGImage, widthPx: Int, face: CGRect, ignored: [CGRect], yaw: Double, t: Double)?
+    /// Last time a frame passed every check for the current pose.
+    private var lastReadyAt: Double = -.infinity
+    /// Latest face reading, for snapshots published outside a frame (shutter tap).
+    private var liveFaceFound = false
+    private var liveYaw: Double = 0
     private var lastPublish: Double = 0
     private var finished = false
 
@@ -196,49 +209,37 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    /// Capture these poses (all five for a new recording, one for a retake).
+    /// Capture these poses (straight, left, right for a new session, one for a retake).
     func reset(targets: [LensPose]) {
         videoQueue.async {
             self.targets = LensPose.guidedOrder.filter { targets.contains($0) }
             self.captured = [:]
-            self.capturedYaw = [:]
-            self.skipped = []
             self.history = []
-            self.holdPose = nil
-            self.holdBest = nil
+            self.readyBest = nil
+            self.lastReadyAt = -.infinity
             self.finished = false
             self.publish(now: CACurrentMediaTime(), force: true)
         }
     }
 
-    func skip(_ pose: LensPose) {
+    /// Shutter tap: the best recent good frame of the current pose becomes its
+    /// photo (same head crop and JPEG as always), then the next pose is asked
+    /// for. Ignored unless the pose is ready.
+    func shoot() {
         videoQueue.async {
-            guard !pose.isRequired, self.captured[pose] == nil else { return }
-            self.skipped.insert(pose)
-            if self.holdPose == pose { self.holdPose = nil; self.holdBest = nil }
+            let now = CACurrentMediaTime()
+            guard !self.finished, let pose = self.currentTarget, let best = self.readyBest, best.pose == pose,
+                  now - self.lastReadyAt <= self.readyGrace else { return }
+            let cropped = self.faceCrop(best.image, face: best.face, ignored: best.ignored, absYaw: best.yaw)
+            guard let jpeg = self.jpegData(cropped.image) else { return }
+            let faceWidth = Int(Double(best.widthPx) * cropped.scale)
+            self.captured[pose] = LensShot(pose: pose, jpeg: jpeg, quality: best.score, faceWidthPx: faceWidth)
+            self.readyBest = nil
+            self.lastReadyAt = -.infinity
+            // The next pose needs its own still moment.
+            self.history = []
             self.checkFinished()
-            self.publish(now: CACurrentMediaTime(), force: true)
-        }
-    }
-
-    /// Stop early once the required poses are in.
-    func finishNow() {
-        videoQueue.async {
-            guard LensPose.guidedOrder.filter({ $0.isRequired && self.targets.contains($0) })
-                .allSatisfy({ self.captured[$0] != nil }) else { return }
-            for pose in self.targets where self.captured[pose] == nil { self.skipped.insert(pose) }
-            self.finished = true
-            self.publish(now: CACurrentMediaTime(), force: true)
-        }
-    }
-
-    /// Review what's captured so far (from the first photo). The review
-    /// screen asks for any missing required angle before enrolling.
-    func reviewNow() {
-        videoQueue.async {
-            guard !self.captured.isEmpty else { return }
-            self.finished = true
-            self.publish(now: CACurrentMediaTime(), force: true)
+            self.publish(now: now, force: true, justCaptured: pose)
         }
     }
 
@@ -285,8 +286,8 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
             }
             self.videoQueue.async {
                 self.history = []
-                self.holdPose = nil
-                self.holdBest = nil
+                self.readyBest = nil
+                self.lastReadyAt = -.infinity
             }
         }
     }
@@ -510,16 +511,13 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         if a.widthNorm > 0.78 { return .moveBack }
         if abs(a.cx - 0.5) > 0.2 || abs(a.cy - 0.45) > 0.22
             || a.rectTopLeft.minY < 0.02 || a.rectTopLeft.maxY > 0.98 { return .centerFace }
-        // Side views (above the eased side-window start) must still show both
-        // eyes with the nose between them, else the head is turned too far.
-        let ease = LensSideEase.shared.degrees
-        let window = LensSelfEnrollRules.sideWindow(ease: ease)
-        let sideTurn = a.yaw > window.min
-        if LensSelfEnrollRules.sideViewNeedsTurnLess(
-            absYaw: a.yaw, landmarksOK: a.landmarksOK, noseBetweenEyes: a.noseBetweenEyes, ease: ease
+        // Turned past the shutter window (30), or turned so far the face no
+        // longer shows both eyes with the nose between them: turn less.
+        let sideTurn = a.yaw > LensSelfEnrollRules.sideWindowMinYaw
+        if LensSelfEnrollRules.shutterNeedsTurnLess(
+            absYaw: a.yaw, landmarksOK: a.landmarksOK, noseBetweenEyes: a.noseBetweenEyes
         ) { return .turnLess }
         if !a.landmarksOK { return .faceCovered }
-        if a.yaw > window.max { return .turnLess }
         if a.pitch > maxPitch || a.roll > maxRoll { return .keepLevel }
         if !a.eyesOpen && !sideTurn { return .openEyes }
         if !a.mouthClosed { return .closeMouth }
@@ -544,7 +542,7 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
     }
 
     private var remaining: [LensPose] {
-        targets.filter { captured[$0] == nil && !skipped.contains($0) }
+        targets.filter { captured[$0] == nil }
     }
 
     private var currentTarget: LensPose? { remaining.first }
@@ -558,57 +556,35 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         }
         history.removeAll { now - $0.t > 1.0 }
 
-        let bucket = liveHint == nil ? LensPose.bucket(yaw: a.yaw, side: a.side, asked: currentTarget) : nil
-        // Only the pose being asked for (guided order) can capture, and only from a
-        // head angle clearly different from the photos already taken (8 deg).
-        let signedYaw = a.yaw * Double(a.side == 0 ? 1 : a.side)
-        let distinct = capturedYaw.allSatisfy { pose, yaw in pose == bucket || abs(signedYaw - yaw) >= LensSelfEnrollRules.poseSeparationDegrees }
-        let wanted = bucket != nil && bucket == currentTarget && distinct
+        // Only the pose being asked for (guided order) can be taken, and only
+        // at its angle: straight |yaw| <= 8, left / right 12..30 that way.
+        let target = currentTarget
+        let fits = liveHint == nil && (target?.fits(yaw: a.yaw, side: a.side) ?? false)
         let still = isStill(now: now)
 
-        if liveHint == nil, let target = currentTarget, !wanted {
+        if liveHint == nil, let target, !fits {
             // Guide toward the target pose.
-            if target.side == 0 {
-                liveHint = a.yaw > 5 ? .turnLess : nil
-            } else if a.side == -target.side && a.yaw > 5 {
-                liveHint = .turnOtherWay
-            } else if a.side == target.side || a.yaw <= 5 {
-                // Guide to the pose's capture window (slight 15..26, more 24..34 minus ease).
-                let side = LensSideEase.shared.window
-                let lo: Double = target.idealYaw > 30 ? side.min : LensSelfEnrollRules.slightWindowMinYaw
-                let hi: Double = target.idealYaw > 30 ? side.max : LensSelfEnrollRules.slightWindowMaxYaw
-                liveHint = a.yaw < lo ? .turnMore : (a.yaw > hi ? .turnLess : nil)
+            switch LensSelfEnrollRules.shutterTurnHint(
+                pose: target.rawValue, absYaw: a.yaw, side: a.side, ease: LensSideEase.shared.degrees
+            ) {
+            case "other": liveHint = .turnOtherWay
+            case "more": liveHint = .turnMore
+            case "less": liveHint = .turnLess
+            default: break
             }
         }
 
-        if let pose = bucket, wanted, still {
-            let score = self.score(a, pose: pose)
-            if holdPose != pose {
-                holdPose = pose
-                holdStart = now
-                holdBest = nil
+        if let target, fits, still {
+            // Good frame: keep the best of the last second for the shutter tap.
+            let score = self.score(a, pose: target)
+            let replace = readyBest.map { $0.pose != target || score > $0.score || now - $0.t > bestMaxAge } ?? true
+            if replace, let image = makeImage(pixelBuffer) {
+                readyBest = (target, score, image, Int(a.widthPx), a.rectTopLeft, a.ignoredTopLeft, a.yaw, now)
             }
-            if holdBest == nil || score > holdBest!.score, let image = makeImage(pixelBuffer) {
-                holdBest = (score, image, Int(a.widthPx), a.rectTopLeft, a.ignoredTopLeft, a.yaw)
-            }
-            if now - holdStart >= holdDuration, let best = holdBest {
-                let cropped = faceCrop(best.image, face: best.face, ignored: best.ignored, absYaw: best.yaw)
-                guard let jpeg = jpegData(cropped.image) else { return }
-                let faceWidth = Int(Double(best.widthPx) * cropped.scale)
-                captured[pose] = LensShot(pose: pose, jpeg: jpeg, quality: best.score, faceWidthPx: faceWidth)
-                capturedYaw[pose] = signedYaw
-                holdPose = nil
-                holdBest = nil
-                checkFinished()
-                publish(now: now, force: true, hint: nil, analysis: a, justCaptured: pose)
-                return
-            }
+            lastReadyAt = now
         } else {
-            if bucket != nil && wanted && !still && liveHint == nil { liveHint = .holdStill }
-            if holdPose != nil && !(bucket == holdPose && wanted) {
-                holdPose = nil
-                holdBest = nil
-            }
+            if fits && !still && liveHint == nil { liveHint = .holdStill }
+            if now - lastReadyAt > readyGrace { readyBest = nil }
         }
         publish(now: now, force: false, hint: liveHint, analysis: a)
     }
@@ -714,12 +690,14 @@ nonisolated final class LensFaceEngine: NSObject, AVCaptureVideoDataOutputSample
         var snapshot = LensEngineSnapshot()
         snapshot.target = currentTarget
         snapshot.hint = steadyHint
-        snapshot.faceFound = (analysis?.faceCount ?? 0) > 0
-        if let analysis { snapshot.yaw = analysis.yaw * Double(analysis.side == 0 ? 1 : analysis.side) }
-        snapshot.holdPose = holdPose
-        snapshot.holdProgress = holdPose == nil ? 0 : min(1, (now - holdStart) / holdDuration)
+        if let analysis {
+            liveFaceFound = analysis.faceCount > 0
+            liveYaw = analysis.yaw * Double(analysis.side == 0 ? 1 : analysis.side)
+        }
+        snapshot.faceFound = liveFaceFound
+        snapshot.yaw = liveYaw
+        snapshot.ready = !finished && readyBest?.pose == currentTarget && readyBest != nil && now - lastReadyAt <= readyGrace
         snapshot.captured = captured
-        snapshot.skipped = skipped
         snapshot.justCaptured = justCaptured
         snapshot.isFinished = finished
         let handler = onSnapshot

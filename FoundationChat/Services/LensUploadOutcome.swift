@@ -2,11 +2,11 @@ import Foundation
 
 /// How an enrollment upload went, for the result screen.
 ///
-/// 8 Dec: all five angles are mandatory (straight, slight left, more left,
-/// slight right, more right) and all five must be accepted. Anything less is
-/// partial: the screen names the refused angles and why, and the only main
-/// action is Record again (restart the head turn). `optionalPoses` is empty;
-/// the optional-refusal path stays for a future policy change.
+/// 10 Dec: the person takes 3 photos (straight, left = slight_left, right =
+/// slight_right) and all three must be accepted. Anything less is partial:
+/// the screen names the refused angles and why, and the only main action is
+/// Take photos again. `optionalPoses` is empty; the optional-refusal path
+/// stays for a future policy change.
 nonisolated struct LensUploadOutcome: Equatable, Sendable {
     struct Refusal: Equatable, Sendable {
         let pose: String?
@@ -20,10 +20,10 @@ nonisolated struct LensUploadOutcome: Equatable, Sendable {
     let requiredRefused: [Refusal]
     let optionalRefused: [Refusal]
 
-    /// 8 Dec: all five angles are mandatory; nothing is optional.
-    static let requiredPoses: Set<String> = ["straight", "slight_left", "more_left", "slight_right", "more_right"]
+    /// All three photos are mandatory; nothing is optional.
+    static let requiredPoses: Set<String> = ["straight", "slight_left", "slight_right"]
     static let optionalPoses: Set<String> = []
-    static let minAccepted = 5
+    static let minAccepted = 3
 
     /// `failed`: per-photo refusals (pose key or nil, sentence already chosen).
     static func evaluate(
@@ -75,17 +75,17 @@ nonisolated struct LensUploadOutcome: Equatable, Sendable {
             let names = requiredRefused.map { $0.title.lowercased() }
             parts.append("Lens refused the required \(names.joined(separator: ", ")) " + (names.count == 1 ? "photo." : "photos."))
         }
-        parts.append("Lens needs all five photos: straight, slight left, more left, slight right and more right.")
-        parts.append("Tap Record again to restart the head turn.")
+        parts.append("Lens needs all 3 photos: straight, left and right.")
+        parts.append("Tap Take photos again to retake them.")
         return parts.joined(separator: " ")
     }
 
     static func title(_ key: String) -> String {
         switch key {
         case "straight": return "Straight"
-        case "slight_left": return "Slight left"
+        case "slight_left": return "Left"
         case "more_left": return "More left"
-        case "slight_right": return "Slight right"
+        case "slight_right": return "Right"
         case "more_right": return "More right"
         default: return "Photo"
         }

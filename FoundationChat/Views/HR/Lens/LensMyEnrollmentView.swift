@@ -4,8 +4,8 @@ import UIKit
 /// "My face enrollment": Apps → HR → Lens for staff who aren't Lens managers,
 /// and the target of the pinned Home task. Own photos and status only.
 ///
-/// - First enrollment (`task == "enroll"`): full guided head turn, replace = false.
-/// - Open grant for all photos: full head turn with replace = true.
+/// - First enrollment (`task == "enroll"`): take 3 photos (straight, left, right), replace = false.
+/// - Open grant for all photos: take the 3 photos with replace = true.
 /// - Open grant for some poses: Retake on just those poses (single-pose capture).
 /// - Nothing open or pending: Request re-enroll (all photos or ticked photos + reason).
 /// - Pending request: status + Cancel request. Last rejection note is shown.
@@ -134,7 +134,7 @@ struct LensMyEnrollmentView: View {
                     header
                     banners
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                        ForEach(LensPose.guidedOrder) { pose in
+                        ForEach(LensPose.displayed(savedPoses: captures.map(\.pose))) { pose in
                             card(pose)
                         }
                     }
