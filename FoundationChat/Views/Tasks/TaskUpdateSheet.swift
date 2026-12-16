@@ -18,6 +18,7 @@ struct TaskUpdateSheet: View {
     @State private var blocker: String
     @State private var tomorrowsPlan: String
     @State private var isSubmitting = false
+    @State private var submittingLabel = "Updating"
     @State private var isLoadingPhotos = false
     @State private var errorMessage: String?
     @State private var selectedPhotoData: [Data] = []
@@ -88,6 +89,9 @@ struct TaskUpdateSheet: View {
                 .presentationBackground(Color.appElevatedSurface)
         }
         .appFormActivity()
+        // Photos upload before progress is saved; swiping the sheet away
+        // mid-save would drop the update, so hold it until Submit finishes.
+        .interactiveDismissDisabled(isSubmitting)
     }
 
     private var submitButton: some View {
@@ -102,6 +106,8 @@ struct TaskUpdateSheet: View {
                     if isSubmitting {
                         ProgressView()
                             .tint(.white)
+                        Text(submittingLabel)
+                            .font(.system(size: 17, weight: .bold))
                     } else {
                         Text("Update it")
                             .font(.system(size: 17, weight: .bold))
@@ -520,10 +526,12 @@ struct TaskUpdateSheet: View {
         let actualToday = AppModuleFormatters.ymd.string(from: Date())
 
         Task {
+            submittingLabel = selectedPhotoData.isEmpty ? "Updating" : "Uploading photos"
             isSubmitting = true
             defer { isSubmitting = false }
             do {
                 let uploadedImages = try await uploadSelectedPhotos(token: token)
+                submittingLabel = "Updating"
                 try await TasksConvexAPIService.updateTask(
                     token: token,
                     taskId: task._id,
