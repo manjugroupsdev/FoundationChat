@@ -18,9 +18,11 @@ struct TaskUpdateSheet: View {
     @State private var blocker: String
     @State private var tomorrowsPlan: String
     @State private var isSubmitting = false
+    @State private var submittingLabel = "Updating"
     @State private var isLoadingPhotos = false
     @State private var errorMessage: String?
     @State private var selectedPhotoData: [Data] = []
+    @State private var photoPreview: TaskPhotoPreviewItem?
     @State private var showingDatePicker = false
     @State private var didSelectDate = false
 
@@ -69,12 +71,27 @@ struct TaskUpdateSheet: View {
             progressText = "\(Int(value.rounded()))%"
             updateStatusFromProgress()
         }
+        .fullScreenCover(item: $photoPreview) { item in
+            if selectedPhotoData.indices.contains(item.index) {
+                TaskLocalPhotoPreview(data: selectedPhotoData[item.index]) {
+                    photoPreview = nil
+                } onRemove: {
+                    if selectedPhotoData.indices.contains(item.index) {
+                        selectedPhotoData.remove(at: item.index)
+                    }
+                    photoPreview = nil
+                }
+            }
+        }
         .sheet(isPresented: $showingDatePicker) {
             taskUpdateDatePicker
                 .appLibraryNativeSheet([.height(470)])
                 .presentationBackground(Color.appElevatedSurface)
         }
         .appFormActivity()
+        // Photos upload before progress is saved; swiping the sheet away
+        // mid-save would drop the update, so hold it until Submit finishes.
+        .interactiveDismissDisabled(isSubmitting)
     }
 
     private var submitButton: some View {
@@ -89,6 +106,8 @@ struct TaskUpdateSheet: View {
                     if isSubmitting {
                         ProgressView()
                             .tint(.white)
+                        Text(submittingLabel)
+                            .font(.system(size: 17, weight: .bold))
                     } else {
                         Text("Update it")
                             .font(.system(size: 17, weight: .bold))
@@ -349,6 +368,8 @@ struct TaskUpdateSheet: View {
                 HStack(spacing: 10) {
                     ForEach(Array(selectedPhotoData.enumerated()), id: \.offset) { index, data in
                         selectedPhotoThumbnail(data: data) {
+                            photoPreview = TaskPhotoPreviewItem(index: index)
+                        } onRemove: {
                             selectedPhotoData.remove(at: index)
                         }
                     }
@@ -452,8 +473,13 @@ struct TaskUpdateSheet: View {
         }
     }
 
-    private func selectedPhotoThumbnail(data: Data, onRemove: @escaping () -> Void) -> some View {
+    private func selectedPhotoThumbnail(
+        data: Data,
+        onPreview: @escaping () -> Void,
+        onRemove: @escaping () -> Void
+    ) -> some View {
         ZStack(alignment: .topTrailing) {
+            Button(action: onPreview) {
             Group {
                 #if canImport(UIKit)
                 if let image = UIImage(data: data) {
@@ -473,6 +499,9 @@ struct TaskUpdateSheet: View {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(Color.appSeparator, lineWidth: 1)
             }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Preview photo")
 
             Button(action: onRemove) {
                 Image(systemName: "xmark")
@@ -497,10 +526,12 @@ struct TaskUpdateSheet: View {
         let actualToday = AppModuleFormatters.ymd.string(from: Date())
 
         Task {
+            submittingLabel = selectedPhotoData.isEmpty ? "Updating" : "Uploading photos"
             isSubmitting = true
             defer { isSubmitting = false }
             do {
                 let uploadedImages = try await uploadSelectedPhotos(token: token)
+                submittingLabel = "Updating"
                 try await TasksConvexAPIService.updateTask(
                     token: token,
                     taskId: task._id,
@@ -552,5 +583,105 @@ private extension String {
     var trimmedForTask: String? {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// Which picked photo is open in the full-screen preview.
+private struct TaskPhotoPreviewItem: Identifiable {
+    let index: Int
+    var id: Int { index }
+}
+
+/// Full-screen preview of a photo picked for a PM task update, before Submit.
+/// Pinch or double-tap to zoom; Close keeps it, Remove drops it.
+private struct TaskLocalPhotoPreview: View {
+    let data: Data
+    let onClose: () -> Void
+    let onRemove: () -> Void
+
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            #if canImport(UIKit)
+            if let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { value in
+                                scale = min(max(lastScale * value.magnification, 1), 5)
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                                if scale <= 1 { resetZoom() }
+                            }
+                            .simultaneously(with: DragGesture()
+                                .onChanged { value in
+                                    guard scale > 1 else { return }
+                                    offset = CGSize(
+                                        width: lastOffset.width + value.translation.width,
+                                        height: lastOffset.height + value.translation.height
+                                    )
+                                }
+                                .onEnded { _ in lastOffset = offset })
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            if scale > 1 { resetZoom() } else { scale = 2.5; lastScale = 2.5 }
+                        }
+                    }
+                    .accessibilityLabel("Photo preview")
+            } else {
+                Text("Unable to show photo")
+                    .foregroundStyle(.white)
+            }
+            #endif
+
+            VStack {
+                HStack {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Color.white.opacity(0.18), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close preview")
+                    Spacer()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+
+                Spacer()
+
+                Button(role: .destructive, action: onRemove) {
+                    Label("Remove photo", systemImage: "trash")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22)
+                        .frame(height: 46)
+                        .background(Color.red.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 28)
+            }
+        }
+    }
+
+    private func resetZoom() {
+        scale = 1
+        lastScale = 1
+        offset = .zero
+        lastOffset = .zero
     }
 }

@@ -1,6 +1,7 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import AVFoundation
 
 struct CameraFirstPhotoPicker<Label: View>: View {
     let maxSelectionCount: Int
@@ -11,8 +12,14 @@ struct CameraFirstPhotoPicker<Label: View>: View {
     @State private var showSourceOptions = false
     @State private var showCamera = false
     @State private var showGallery = false
+    @State private var showCameraDenied = false
     @State private var galleryItems: [PhotosPickerItem] = []
-    @State private var capturedImage: UIImage?
+
+    /// Delay before presenting the camera/gallery after the "Add Photo" dialog
+    /// closes. Presenting while the dialog is still dismissing is silently
+    /// ignored by UIKit when the picker itself lives inside a sheet (e.g. the
+    /// PM task "Today's Update" sheet), which made Camera look dead.
+    private static var presentDelay: TimeInterval { 0.35 }
 
     init(
         maxSelectionCount: Int = 1,
@@ -36,20 +43,24 @@ struct CameraFirstPhotoPicker<Label: View>: View {
         .disabled(isDisabled)
         .confirmationDialog("Add Photo", isPresented: $showSourceOptions, titleVisibility: .visible) {
             Button("Camera") {
-                if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                    showCamera = true
-                } else {
-                    showGallery = true
-                }
+                afterDialogCloses { openCamera() }
             }
             Button("Gallery") {
-                showGallery = true
+                afterDialogCloses { showGallery = true }
             }
             Button("Cancel", role: .cancel) {}
         }
         .fullScreenCover(isPresented: $showCamera) {
-            NativeCameraCaptureView(image: $capturedImage)
-                .ignoresSafeArea()
+            NativeCameraCaptureView { image in
+                showCamera = false
+                guard let image else { return }
+                Task {
+                    if let data = image.cameraFirstJPEGData() {
+                        await onPhotos([data])
+                    }
+                }
+            }
+            .ignoresSafeArea()
         }
         .photosPicker(
             isPresented: $showGallery,
@@ -57,14 +68,18 @@ struct CameraFirstPhotoPicker<Label: View>: View {
             maxSelectionCount: maxSelectionCount,
             matching: .images
         )
-        .onChange(of: capturedImage) { _, image in
-            guard let image else { return }
-            capturedImage = nil
-            Task {
-                if let data = image.cameraFirstJPEGData() {
-                    await onPhotos([data])
+        .alert("Camera access is off", isPresented: $showCameraDenied) {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
                 }
             }
+            Button("Use Gallery") {
+                afterDialogCloses { showGallery = true }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Allow camera access for M-Chat in Settings to take a photo.")
         }
         .onChange(of: galleryItems) { _, items in
             guard !items.isEmpty else { return }
@@ -85,11 +100,43 @@ struct CameraFirstPhotoPicker<Label: View>: View {
             }
         }
     }
+
+    private func afterDialogCloses(_ action: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.presentDelay) {
+            MainActor.assumeIsolated { action() }
+        }
+    }
+
+    private func openCamera() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            // Simulator / no camera: fall back to the gallery as before.
+            showGallery = true
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            showCamera = true
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        showCamera = true
+                    } else {
+                        showCameraDenied = true
+                    }
+                }
+            }
+        default:
+            showCameraDenied = true
+        }
+    }
 }
 
 private struct NativeCameraCaptureView: UIViewControllerRepresentable {
-    @Binding var image: UIImage?
-    @Environment(\.dismiss) private var dismiss
+    /// Called once with the captured photo, or nil when cancelled. The owner
+    /// closes the camera itself, so this does not depend on reading
+    /// `@Environment(\.dismiss)` from the UIKit coordinator.
+    let onFinish: (UIImage?) -> Void
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
@@ -102,29 +149,37 @@ private struct NativeCameraCaptureView: UIViewControllerRepresentable {
         return picker
     }
 
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {
+        context.coordinator.onFinish = onFinish
+    }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
+        Coordinator(onFinish: onFinish)
     }
 
     final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
-        private let parent: NativeCameraCaptureView
+        var onFinish: (UIImage?) -> Void
+        private var didFinish = false
 
-        init(parent: NativeCameraCaptureView) {
-            self.parent = parent
+        init(onFinish: @escaping (UIImage?) -> Void) {
+            self.onFinish = onFinish
         }
 
         func imagePickerController(
             _ picker: UIImagePickerController,
             didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
         ) {
-            parent.image = info[.editedImage] as? UIImage ?? info[.originalImage] as? UIImage
-            parent.dismiss()
+            finish(info[.editedImage] as? UIImage ?? info[.originalImage] as? UIImage)
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            parent.dismiss()
+            finish(nil)
+        }
+
+        private func finish(_ image: UIImage?) {
+            guard !didFinish else { return }
+            didFinish = true
+            onFinish(image)
         }
     }
 }
