@@ -471,18 +471,22 @@ struct LoansView: View {
                         }
                     } label: {
                         Text(tab.title)
-                            .font(.system(size: 15, weight: selectedTab == tab ? .semibold : .medium))
+                            .font(.system(size: 14, weight: selectedTab == tab ? .semibold : .medium))
                             .foregroundStyle(selectedTab == tab ? .white : Color.appSecondaryText)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 32)
+                            .frame(height: 34)
                             .background(selectedTab == tab ? Color(hex: 0x0B61CA) : Color.clear, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(3)
-            .frame(height: 38)
+            .padding(4)
+            .frame(height: 42)
             .background(Color.adaptiveTint(0xEAECF0), in: Capsule())
+            .overlay {
+                Capsule()
+                    .stroke(Color.adaptiveTint(0xD0D5DD), lineWidth: 1)
+            }
 
             Button {
                 if selectedTab == .loans {
@@ -492,11 +496,14 @@ struct LoansView: View {
                 }
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .bold))
+                    .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(Color.appPrimaryText)
-                    .frame(width: 38, height: 38)
-                    .background(Color.appSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                    .frame(width: 42, height: 42)
+                    .background(Color.appSurface, in: Circle())
+                    .overlay {
+                        Circle()
+                            .stroke(Color.adaptiveTint(0xD0D5DD), lineWidth: 1)
+                    }
             }
             .buttonStyle(.plain)
         }
@@ -1649,7 +1656,7 @@ private struct LoanHeroCard: View {
                         .padding(.vertical, 4)
                         .background((loan.status == .pending ? Color.adaptiveTint(0xFFF4E5) : Color.adaptiveTint(0xEAF3FF)), in: Capsule())
 
-                    if loan.status == .pending, let onCancel {
+                    if loan.canApplicantCancel, let onCancel {
                         Button(action: onCancel) {
                             Image(systemName: "trash")
                                 .font(.system(size: 14, weight: .semibold))
@@ -1792,7 +1799,7 @@ private struct AdvanceHeroCard: View {
                         .padding(.vertical, 5)
                         .background(loan.status == .pending ? Color.adaptiveTint(0xFFF4E5) : Color.adaptiveTint(0xEAF3FF), in: Capsule())
 
-                    if loan.status == .pending, let onCancel {
+                    if loan.canApplicantCancel, let onCancel {
                         Button(action: onCancel) {
                             Image(systemName: "trash")
                                 .font(.system(size: 13, weight: .semibold))
@@ -1854,36 +1861,47 @@ private struct AdvanceTrackerPills: View {
 
             Rectangle()
                 .fill(Color.clear)
-                .frame(height: 1)
+                .frame(height: 2)
                 .overlay {
                     GeometryReader { proxy in
                         Path { path in
-                            path.move(to: CGPoint(x: 0, y: 0.5))
-                            path.addLine(to: CGPoint(x: proxy.size.width, y: 0.5))
+                            path.move(to: CGPoint(x: 0, y: 1))
+                            path.addLine(to: CGPoint(x: proxy.size.width, y: 1))
                         }
-                        .stroke(Color(hex: 0x1BCB0B), style: StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
+                        .stroke(
+                            hrDone ? Color(hex: 0x12B76A) : Color.adaptiveTint(0xD0D5DD),
+                            style: StrokeStyle(lineWidth: hrDone ? 2 : 1.5, dash: [5, 4])
+                        )
                     }
                 }
 
-            step(title: "Acc's", icon: "apps.iphone", isDone: accountsDone)
+            step(title: "Accounts", icon: "apps.iphone", isDone: accountsDone)
         }
-        .padding(.horizontal, 16)
-        .frame(height: 42)
+        .padding(.horizontal, 12)
+        .frame(height: 44)
     }
 
     private func step(title: String, icon: String, isDone: Bool) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: isDone ? "checkmark" : icon)
-                .font(.system(size: 12, weight: .semibold))
+            Image(systemName: isDone ? "checkmark.circle.fill" : icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isDone ? Color(hex: 0x12B76A) : Color(hex: 0x667085))
             Text(title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 13, weight: isDone ? .bold : .medium))
+                .foregroundStyle(isDone ? Color(hex: 0x027A48) : Color(hex: 0x475467))
         }
-        .foregroundStyle(isDone ? Color(hex: 0x1BCB0B) : Color.appTertiaryText)
-        .frame(width: 88, height: 30)
-        .background(Color.appSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 14)
+        .frame(height: 36)
+        .background(
+            isDone ? Color.adaptiveTint(0xECFDF3) : Color.appFieldBackground,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
         .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isDone ? Color(hex: 0x1BCB0B) : Color.appSeparator, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    isDone ? Color(hex: 0x12B76A) : Color.adaptiveTint(0xD0D5DD),
+                    lineWidth: isDone ? 1.5 : 1
+                )
         }
     }
 
@@ -1898,7 +1916,9 @@ private struct AdvanceTrackerPills: View {
         }
     }
 
-    private var hrDone: Bool { stageRank >= 4 }
+    private var hrDone: Bool {
+        stageRank >= 4 || loan.approvalStatus?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == "approved"
+    }
     private var accountsDone: Bool { stageRank >= 5 }
 }
 

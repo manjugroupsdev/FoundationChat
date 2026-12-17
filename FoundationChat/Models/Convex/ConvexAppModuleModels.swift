@@ -147,6 +147,23 @@ struct AppLoan: Codable, Identifiable, Equatable, Sendable {
         let titleText = title.lowercased()
         return request == "salary_advance" || request == "advance" || titleText.contains("advance")
     }
+
+    /// True only while pending and no approver has approved yet (matches api.loans.cancel & Android).
+    var canApplicantCancel: Bool {
+        guard status == .pending else { return false }
+        if approvalStatus?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == "approved" {
+            return false
+        }
+        let stage = currentStage?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isSalaryAdvance {
+            return stage != "accountant_pending" && stage != "accounts_pending"
+                && stage != "disbursed" && stage != "completed" && stage != "active" && stage != "approved"
+        }
+        if nominee1Status?.lowercased() == "approved" || nominee2Status?.lowercased() == "approved" {
+            return false
+        }
+        return stage.isEmpty || stage == "nominee_pending"
+    }
 }
 
 enum AppLoanMapper {
