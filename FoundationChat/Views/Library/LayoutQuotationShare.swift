@@ -20,6 +20,7 @@ final class LayoutQuotationShare: NSObject, WKNavigationDelegate {
     private let request: Request
     private let webView: WKWebView
     private var finished = false
+    private var overlay: UIView?
 
     private init(request: Request) {
         self.request = request
@@ -30,8 +31,11 @@ final class LayoutQuotationShare: NSObject, WKNavigationDelegate {
     }
 
     static func share(_ request: Request) {
+        // One at a time: a second tap while the PDF is being made does nothing.
+        guard active == nil else { return }
         let job = LayoutQuotationShare(request: request)
         active = job
+        job.showPreparing()
         job.webView.load(URLRequest(url: request.url))
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak job] in job?.finish(pdf: nil) }
     }
@@ -84,6 +88,8 @@ final class LayoutQuotationShare: NSObject, WKNavigationDelegate {
         finished = true
         webView.stopLoading()
         webView.navigationDelegate = nil
+        overlay?.removeFromSuperview()
+        overlay = nil
         if let pdf {
             presentShareSheet(items: [pdf, request.text])
         } else {
@@ -106,11 +112,52 @@ final class LayoutQuotationShare: NSObject, WKNavigationDelegate {
         presenter.present(sheet, animated: true)
     }
 
-    private static func topViewController() -> UIViewController? {
-        let scene = UIApplication.shared.connectedScenes
+    /// "Preparing quotation PDF…" over the map until the share sheet opens.
+    private func showPreparing() {
+        guard let window = Self.keyWindow() else { return }
+        let dim = UIView(frame: window.bounds)
+        dim.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        dim.backgroundColor = UIColor.black.withAlphaComponent(0.25)
+
+        let card = UIView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.backgroundColor = .systemBackground
+        card.layer.cornerRadius = 14
+
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.startAnimating()
+        let label = UILabel()
+        label.text = "Preparing quotation PDF…"
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.textColor = .label
+
+        let row = UIStackView(arrangedSubviews: [spinner, label])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.spacing = 10
+        row.alignment = .center
+        card.addSubview(row)
+        dim.addSubview(card)
+        NSLayoutConstraint.activate([
+            card.centerXAnchor.constraint(equalTo: dim.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: dim.centerYAnchor),
+            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16),
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 18),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -18),
+        ])
+        window.addSubview(dim)
+        overlay = dim
+    }
+
+    private static func keyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-        var top = scene?.windows.first { $0.isKeyWindow }?.rootViewController
+            .first { $0.activationState == .foregroundActive }?
+            .windows.first { $0.isKeyWindow }
+    }
+
+    private static func topViewController() -> UIViewController? {
+        var top = keyWindow()?.rootViewController
         while let presented = top?.presentedViewController { top = presented }
         return top
     }
