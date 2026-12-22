@@ -245,6 +245,8 @@ private struct LayoutMapWebView: UIViewRepresentable {
     }
 
     private static let bridgeName = "mconnectLayout"
+    /// "Share quotation" (plot-quotation-share.tsx in the web repo).
+    private static let quotationBridgeName = "mconnectQuotation"
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -261,6 +263,7 @@ private struct LayoutMapWebView: UIViewRepresentable {
             )
         )
         configuration.userContentController.add(context.coordinator, name: Self.bridgeName)
+        configuration.userContentController.add(context.coordinator, name: Self.quotationBridgeName)
 
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.navigationDelegate = context.coordinator
@@ -282,6 +285,7 @@ private struct LayoutMapWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         view.configuration.userContentController.removeScriptMessageHandler(forName: bridgeName)
+        view.configuration.userContentController.removeScriptMessageHandler(forName: quotationBridgeName)
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
@@ -326,6 +330,10 @@ private struct LayoutMapWebView: UIViewRepresentable {
 
         /// Messages from the map page (see staff-layout-map.tsx in the web repo).
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == LayoutMapWebView.quotationBridgeName {
+                shareQuotation(message.body)
+                return
+            }
             guard let body = message.body as? [String: Any],
                   body["type"] as? String == "book",
                   let plotNo = body["plotNo"] as? String, !plotNo.isEmpty
@@ -336,6 +344,26 @@ private struct LayoutMapWebView: UIViewRepresentable {
                 return value
             }
             parent.onBook(BookRequest(plotNo: plotNo, customerPhone: text("customerPhone"), customerName: text("customerName")))
+        }
+
+        /// The quotation link from the page, sent as a PDF through the share sheet.
+        private func shareQuotation(_ body: Any) {
+            guard let body = body as? [String: Any],
+                  let link = body["url"] as? String,
+                  let url = URL(string: link),
+                  // Only this app's own web host, so the page can't hand us any other link.
+                  url.host == parent.url.host, url.path.hasPrefix("/m/quotation/")
+            else { return }
+            let digits = ((body["phone"] as? String) ?? "").filter(\.isNumber)
+            let text = ((body["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor in
+                LayoutQuotationShare.share(.init(
+                    url: url,
+                    text: text.isEmpty ? link : text,
+                    phone: digits.count == 10 ? digits : nil,
+                    quotationNo: (body["quotationNo"] as? String) ?? ""
+                ))
+            }
         }
     }
 }
