@@ -407,6 +407,24 @@ enum ChatAPIService {
     return try await decode(ChatCallTicket.self, from: data)
   }
 
+  /// One-to-one block (web chat/blocks). action: "status" | "block" | "unblock".
+  /// The signed-in person is always the one blocking.
+  struct ChatBlockState: Decodable, Sendable, Equatable {
+    var canBlock: Bool = false
+    var blockedByMe: Bool = false
+    var blockedMe: Bool = false
+    var isBlocked: Bool { blockedByMe || blockedMe }
+  }
+
+  static func chatBlock(token: String, conversationId: String, action: String) async throws -> ChatBlockState {
+    let data = try await post(
+      path: "/api/chat/blocks",
+      token: token,
+      jsonBody: ["conversationId": conversationId, "action": action]
+    )
+    return try await decode(ChatBlockState.self, from: data)
+  }
+
   /// Upload chat media through the authenticated endpoint used by Android.
   static func uploadAttachment(
     token: String,
