@@ -43,6 +43,9 @@ struct ConversationDetailView: View {
   @State private var activeCall: ChatCallRequest?
   @State private var isStartingCall = false
   @State private var callError: String?
+  @State private var blockState = ChatAPIService.ChatBlockState()
+  @State private var isBlockConfirmPresented = false
+  @State private var isUpdatingBlock = false
   @State private var replyTarget: Message?
   @State private var pendingImageAttachment: PendingImageAttachment?
   @State private var messagesToForward: [Message] = []
@@ -293,6 +296,7 @@ struct ConversationDetailView: View {
       startPolling()
       startTypingPolling()
       startPresencePolling()
+      await loadBlockState()
     }
     .onDisappear {
       isVisible = false
@@ -347,46 +351,50 @@ struct ConversationDetailView: View {
           )
         }
 
-        ConversationDetailInputView(
-          newMessage: $newMessage,
-          isGenerating: $isGenerating,
-          pendingVoicePreviewURL: $pendingVoicePreviewURL,
-          isInputFocused: $isInputFocused,
-          isVoiceRecording: isVoiceRecording,
-          voiceRecordingElapsed: voiceRecordingElapsed,
-          isEmojiPanelVisible: $isEmojiPanelVisible,
-          onAddAttachment: {
-            guard !isGenerating else { return }
-            isInputFocused = false
-            isEmojiPanelVisible = false
-            isAttachmentOptionsPresented = true
-          },
-          onVoiceTap: {
-            Task {
-              await startVoiceRecording()
+        if blockState.isBlocked {
+          blockedChatBar
+        } else {
+          ConversationDetailInputView(
+            newMessage: $newMessage,
+            isGenerating: $isGenerating,
+            pendingVoicePreviewURL: $pendingVoicePreviewURL,
+            isInputFocused: $isInputFocused,
+            isVoiceRecording: isVoiceRecording,
+            voiceRecordingElapsed: voiceRecordingElapsed,
+            isEmojiPanelVisible: $isEmojiPanelVisible,
+            onAddAttachment: {
+              guard !isGenerating else { return }
+              isInputFocused = false
+              isEmojiPanelVisible = false
+              isAttachmentOptionsPresented = true
+            },
+            onVoiceTap: {
+              Task {
+                await startVoiceRecording()
+              }
+            },
+            onVoiceRelease: {
+              Task {
+                await finishVoiceRecordingForPreview()
+              }
+            },
+            onCancelVoiceRecording: {
+              cancelVoiceRecording()
+            },
+            onSendVoicePreview: {
+              await sendVoicePreview()
+            },
+            onDiscardVoicePreview: {
+              discardVoicePreview()
+            },
+            pendingVoicePreviewDuration: pendingVoicePreviewDuration,
+            onSend: {
+              isGenerating = true
+              await streamNewMessage()
+              isGenerating = false
             }
-          },
-          onVoiceRelease: {
-            Task {
-              await finishVoiceRecordingForPreview()
-            }
-          },
-          onCancelVoiceRecording: {
-            cancelVoiceRecording()
-          },
-          onSendVoicePreview: {
-            await sendVoicePreview()
-          },
-          onDiscardVoicePreview: {
-            discardVoicePreview()
-          },
-          pendingVoicePreviewDuration: pendingVoicePreviewDuration,
-          onSend: {
-            isGenerating = true
-            await streamNewMessage()
-            isGenerating = false
-          }
-        )
+          )
+        }
       }
     }
     .sheet(item: $activeDetailSheet) { sheet in
@@ -580,12 +588,14 @@ struct ConversationDetailView: View {
                 Image(systemName: "phone")
               }
               .accessibilityLabel("Audio call")
+              .disabled(blockState.isBlocked)
               Button {
                 Task { await startCall(audioOnly: false) }
               } label: {
                 Image(systemName: "video")
               }
               .accessibilityLabel("Video call")
+              .disabled(blockState.isBlocked)
             }
             conversationOptionsMenu
           }
@@ -598,10 +608,74 @@ struct ConversationDetailView: View {
       ChatCallView(request: request)
         .environment(authStore)
     }
+    .confirmationDialog(
+      "Block \(conversationTitle)?",
+      isPresented: $isBlockConfirmPresented,
+      titleVisibility: .visible
+    ) {
+      Button("Block", role: .destructive) {
+        Task { await updateBlock("block") }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Neither of you will be able to send messages or call in this chat. Old messages stay. You can unblock anytime.")
+    }
     .alert("Call", isPresented: Binding(get: { callError != nil }, set: { if !$0 { callError = nil } })) {
       Button("OK", role: .cancel) {}
     } message: {
       Text(callError ?? "")
+    }
+  }
+
+  // MARK: - Block (one-to-one, web chat/blocks)
+
+  private var blockedChatBar: some View {
+    HStack(spacing: 12) {
+      Image(systemName: "hand.raised.fill")
+        .foregroundStyle(Color.appTertiaryText)
+      Text(blockState.blockedByMe
+        ? "You blocked \(conversationTitle)."
+        : "You can't message or call \(conversationTitle). You were blocked.")
+        .font(.system(size: 14, weight: .medium))
+        .foregroundStyle(Color.appPrimaryText)
+        .multilineTextAlignment(.center)
+      if blockState.blockedByMe {
+        Button("Unblock") {
+          Task { await updateBlock("unblock") }
+        }
+        .font(.system(size: 14, weight: .semibold))
+        .disabled(isUpdatingBlock)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.horizontal, 16)
+    .padding(.vertical, 14)
+    .background(Color.appElevatedSurface)
+  }
+
+  /// One small request when the chat opens; groups come back canBlock = false.
+  @MainActor
+  private func loadBlockState() async {
+    guard let remoteConversationID = conversation.remoteConversationID,
+      let token = authStore.currentSession?.token
+    else { return }
+    if let state = try? await ChatAPIService.chatBlock(token: token, conversationId: remoteConversationID, action: "status") {
+      blockState = state
+    }
+  }
+
+  @MainActor
+  private func updateBlock(_ action: String) async {
+    guard !isUpdatingBlock,
+      let remoteConversationID = conversation.remoteConversationID,
+      let token = authStore.currentSession?.token
+    else { return }
+    isUpdatingBlock = true
+    defer { isUpdatingBlock = false }
+    do {
+      blockState = try await ChatAPIService.chatBlock(token: token, conversationId: remoteConversationID, action: action)
+    } catch {
+      callError = action == "block" ? "Couldn't block. Try again." : "Couldn't unblock. Try again."
     }
   }
 
@@ -614,6 +688,10 @@ struct ConversationDetailView: View {
       let remoteConversationID = conversation.remoteConversationID,
       let token = authStore.currentSession?.token
     else { return }
+    if blockState.isBlocked {
+      callError = blockState.blockedByMe ? "You blocked this person. Unblock to call." : "You can't call this person."
+      return
+    }
     isStartingCall = true
     defer { isStartingCall = false }
     do {
@@ -689,6 +767,22 @@ struct ConversationDetailView: View {
         activeDetailSheet = .info
       } label: {
         Label("Conversation Info", systemImage: "info.circle")
+      }
+
+      if blockState.canBlock {
+        if blockState.blockedByMe {
+          Button {
+            Task { await updateBlock("unblock") }
+          } label: {
+            Label("Unblock", systemImage: "hand.raised.slash")
+          }
+        } else {
+          Button(role: .destructive) {
+            isBlockConfirmPresented = true
+          } label: {
+            Label("Block", systemImage: "hand.raised")
+          }
+        }
       }
     } label: {
       Image(systemName: "magnifyingglass")
