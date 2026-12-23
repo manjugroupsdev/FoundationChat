@@ -174,6 +174,13 @@ final class ChatCallModel: ObservableObject {
   }
 }
 
+extension Participant {
+  /// Fixed id for a call tile. LiveKit's `Participant` hashes its whole live
+  /// state (mic, speaking, tracks), so it changes mid-call and must never be a
+  /// SwiftUI `ForEach` id: that crashed the app as soon as a mic turned on.
+  var callTileID: ObjectIdentifier { ObjectIdentifier(self) }
+}
+
 struct ChatCallView: View {
   @Environment(AuthStore.self) private var authStore
   @Environment(\.dismiss) private var dismiss
@@ -291,7 +298,7 @@ struct ChatCallView: View {
     return VStack(spacing: 8) {
       ForEach(rows.indices, id: \.self) { index in
         HStack(spacing: 8) {
-          ForEach(rows[index], id: \.self) { person in
+          ForEach(rows[index], id: \.callTileID) { person in
             tile(person)
           }
         }
