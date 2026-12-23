@@ -617,6 +617,7 @@ struct ConversationsListView: View {
       existing.attachementDescription = remoteMessage.attachmentDescription
       existing.attachementThumbnail = remoteMessage.attachmentThumbnail
       existing.attachementURL = remoteMessage.attachmentUrl
+      existing.callKind = remoteMessage.callKind
       if existing.isDeleted {
         clearDeletedMessagePayload(existing)
       }
@@ -638,6 +639,7 @@ struct ConversationsListView: View {
       pendingMessage.attachementDescription = remoteMessage.attachmentDescription
       pendingMessage.attachementThumbnail = remoteMessage.attachmentThumbnail
       pendingMessage.attachementURL = remoteMessage.attachmentUrl
+      pendingMessage.callKind = remoteMessage.callKind
       if pendingMessage.isDeleted {
         clearDeletedMessagePayload(pendingMessage)
       }
@@ -658,7 +660,8 @@ struct ConversationsListView: View {
       attachementDescription: remoteMessage.attachmentDescription,
       attachementThumbnail: remoteMessage.attachmentThumbnail,
       attachementURL: remoteMessage.attachmentUrl,
-      isDeleted: remoteMessage.isDeleted == true
+      isDeleted: remoteMessage.isDeleted == true,
+      callKind: remoteMessage.callKind
     )
     if localMessage.isDeleted {
       clearDeletedMessagePayload(localMessage)

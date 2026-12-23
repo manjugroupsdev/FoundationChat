@@ -359,7 +359,8 @@ enum ChatAPIService {
     parentMessageId: String? = nil,
     mentionedStaffIds: [String]? = nil,
     channelMentionType: String? = nil,
-    attachments: [[String: Any]]? = nil
+    attachments: [[String: Any]]? = nil,
+    callKind: String? = nil
   ) async throws -> String {
     guard (channelId == nil) != (conversationId == nil) else {
       throw ChatAPIError.unexpected("Send message requires exactly one channelId or conversationId")
@@ -371,10 +372,39 @@ enum ChatAPIService {
     if let mentionedStaffIds { json["mentionedStaffIds"] = mentionedStaffIds }
     if let channelMentionType { json["channelMentionType"] = channelMentionType }
     if let attachments, !attachments.isEmpty { json["attachments"] = attachments }
+    // "Call started" message → Join card for everyone (web, Android, iOS).
+    if let callKind {
+      json["videoCall"] = true
+      if callKind == "audio" { json["audioOnly"] = true }
+    }
     let data = try await post(path: "/api/chat/messages/send", token: token, jsonBody: json)
     let wrapper = try await decode(SendMessageResponse.self, from: data)
     guard let id = wrapper.messageId else { throw ChatAPIError.unexpected("Missing messageId") }
     return id
+  }
+
+  /// Short-lived AIRIX (LiveKit) join ticket for this chat's call. Members only;
+  /// the AIRIX key stays on the server.
+  struct ChatCallTicket: Decodable, Sendable {
+    let livekitUrl: String
+    let token: String
+    let roomId: String?
+  }
+
+  static func fetchCallTicket(
+    token: String,
+    channelId: String? = nil,
+    conversationId: String? = nil,
+    audioOnly: Bool
+  ) async throws -> ChatCallTicket {
+    guard (channelId == nil) != (conversationId == nil) else {
+      throw ChatAPIError.unexpected("A call needs exactly one channelId or conversationId")
+    }
+    var json: [String: Any] = ["audioOnly": audioOnly]
+    if let channelId { json["channelId"] = channelId }
+    if let conversationId { json["conversationId"] = conversationId }
+    let data = try await post(path: "/api/chat/calls/token", token: token, jsonBody: json)
+    return try await decode(ChatCallTicket.self, from: data)
   }
 
   /// Upload chat media through the authenticated endpoint used by Android.

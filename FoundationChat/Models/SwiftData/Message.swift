@@ -28,6 +28,8 @@ final class Message {
   var pendingConversationID: String?
   var pendingParentMessageID: String?
   var pendingMentionedStaffIds: String?
+  /// "audio" / "video" when this is a chat call message (Join card); nil otherwise.
+  var callKind: String?
 
   init(
     content: String, role: Role, timestamp: Date,
@@ -50,7 +52,8 @@ final class Message {
     deliveryError: String? = nil,
     pendingConversationID: String? = nil,
     pendingParentMessageID: String? = nil,
-    pendingMentionedStaffIds: String? = nil
+    pendingMentionedStaffIds: String? = nil,
+    callKind: String? = nil
   ) {
     self.remoteMessageID = remoteMessageID
     self.senderStackUserId = senderStackUserId
@@ -75,5 +78,6 @@ final class Message {
     self.pendingConversationID = pendingConversationID
     self.pendingParentMessageID = pendingParentMessageID
     self.pendingMentionedStaffIds = pendingMentionedStaffIds
+    self.callKind = callKind
   }
 }
