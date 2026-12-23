@@ -40,6 +40,9 @@ struct ConversationDetailView: View {
   @State private var capturedCameraMedia: CapturedChatMedia?
   @State private var isFileImporterPresented = false
   @State private var activeDetailSheet: ActiveDetailSheet?
+  @State private var activeCall: ChatCallRequest?
+  @State private var isStartingCall = false
+  @State private var callError: String?
   @State private var replyTarget: Message?
   @State private var pendingImageAttachment: PendingImageAttachment?
   @State private var messagesToForward: [Message] = []
@@ -166,6 +169,17 @@ struct ConversationDetailView: View {
                   .padding(.top, index == 0 ? 12 : 16)
               }
 
+              if let callKind = message.callKind, !message.isDeleted {
+                // "Call started" (web / Android / iOS) → Join card, not a bubble.
+                ChatCallMessageCard(
+                  isAudio: callKind == "audio",
+                  starter: isOutgoingMessage(message) ? "You" : messageInfoSenderName(for: message),
+                  time: message.timestamp,
+                  isMine: isOutgoingMessage(message),
+                  onJoin: { openCall(audioOnly: callKind == "audio") }
+                )
+                .id(message.id)
+              } else {
               MessageView(
                 message: message,
                 otherParticipantLastReadAt: conversation.otherParticipantLastReadAt,
@@ -196,6 +210,7 @@ struct ConversationDetailView: View {
                 }
               )
               .id(message.id)
+              }
             }
           }
           .scrollTargetLayout()
@@ -557,11 +572,74 @@ struct ConversationDetailView: View {
         }
 
         ToolbarItem(placement: .topBarTrailing) {
-          conversationOptionsMenu
+          HStack(spacing: 14) {
+            if conversation.remoteConversationID != nil {
+              Button {
+                Task { await startCall(audioOnly: true) }
+              } label: {
+                Image(systemName: "phone")
+              }
+              .accessibilityLabel("Audio call")
+              Button {
+                Task { await startCall(audioOnly: false) }
+              } label: {
+                Image(systemName: "video")
+              }
+              .accessibilityLabel("Video call")
+            }
+            conversationOptionsMenu
+          }
+          .disabled(isStartingCall)
         }
       }
     }
     .toolbar(.hidden, for: .tabBar)
+    .fullScreenCover(item: $activeCall) { request in
+      ChatCallView(request: request)
+        .environment(authStore)
+    }
+    .alert("Call", isPresented: Binding(get: { callError != nil }, set: { if !$0 { callError = nil } })) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(callError ?? "")
+    }
+  }
+
+  // MARK: - Calls
+
+  /// Posts the "call started" message (Join card for everyone), then opens the call.
+  @MainActor
+  private func startCall(audioOnly: Bool) async {
+    guard !isStartingCall, activeCall == nil, !ChatCallState.isInCall,
+      let remoteConversationID = conversation.remoteConversationID,
+      let token = authStore.currentSession?.token
+    else { return }
+    isStartingCall = true
+    defer { isStartingCall = false }
+    do {
+      _ = try await ChatAPIService.sendMessage(
+        token: token,
+        conversationId: remoteConversationID,
+        body: audioOnly ? ChatCallMessageText.audio : ChatCallMessageText.video,
+        callKind: audioOnly ? "audio" : "video"
+      )
+    } catch {
+      callError = "Could not start the call. Check your internet and try again."
+      return
+    }
+    openCall(audioOnly: audioOnly)
+  }
+
+  private func openCall(audioOnly: Bool) {
+    guard activeCall == nil, !ChatCallState.isInCall,
+      let remoteConversationID = conversation.remoteConversationID
+    else { return }
+    activeCall = ChatCallRequest(
+      channelId: nil,
+      conversationId: remoteConversationID,
+      title: conversationTitle,
+      audioOnly: audioOnly
+    )
   }
 
   private var conversationAvatar: some View {
@@ -3248,7 +3326,8 @@ extension ConversationDetailView {
             replyPreviewText: parent.map { replyPreviewText(for: $0) },
             replySenderName: parent.map { replySenderName(for: $0) },
             reactionSummary: encodeReactions(remoteMessage.reactions ?? []),
-            isDeleted: remoteMessage.isDeleted == true
+            isDeleted: remoteMessage.isDeleted == true,
+            callKind: remoteMessage.callKind
           )
         )
         if let localMessage = ordered.last, remoteMessage.isDeleted == true {
@@ -3334,6 +3413,7 @@ extension ConversationDetailView {
     localMessage.pendingConversationID = nil
     localMessage.pendingParentMessageID = nil
     localMessage.pendingMentionedStaffIds = nil
+    localMessage.callKind = remoteMessage.callKind
 
     if isDeleted {
       clearDeletedMessagePayload(localMessage)

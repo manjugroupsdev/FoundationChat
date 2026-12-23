@@ -227,6 +227,8 @@ struct ChannelChatView: View {
   @State private var errorMessage: String?
   @State private var isInviteSheetPresented = false
   @State private var isGroupInfoPresented = false
+  @State private var activeCall: ChatCallRequest?
+  @State private var isStartingCall = false
   @State private var isSendingMessage = false
   @State private var isJoiningChannel = false
   @State private var hasJoinedPublicChannel = false
@@ -289,11 +291,23 @@ struct ChannelChatView: View {
               .padding(.top, 40)
             } else {
               ForEach(messages) { message in
-                ChannelMessageRow(
-                  message: message,
-                  isMine: message.senderStackUserId == currentUserStackUserId
-                )
-                .id(message.id)
+                if let callKind = message.callKind {
+                  // "Call started" (web / Android / iOS) → Join card, not a bubble.
+                  ChatCallMessageCard(
+                    isAudio: callKind == "audio",
+                    starter: message.senderStackUserId == currentUserStackUserId ? "You" : (message.senderName ?? "Someone"),
+                    time: message.createdDate,
+                    isMine: message.senderStackUserId == currentUserStackUserId,
+                    onJoin: { openCall(audioOnly: callKind == "audio") }
+                  )
+                  .id(message.id)
+                } else {
+                  ChannelMessageRow(
+                    message: message,
+                    isMine: message.senderStackUserId == currentUserStackUserId
+                  )
+                  .id(message.id)
+                }
               }
             }
           }
@@ -322,12 +336,34 @@ struct ChannelChatView: View {
           }
         }
 
+        if !needsJoin {
+          Button {
+            Task { await startCall(audioOnly: true) }
+          } label: {
+            Image(systemName: "phone")
+          }
+          .accessibilityLabel("Audio call")
+          .disabled(isStartingCall)
+
+          Button {
+            Task { await startCall(audioOnly: false) }
+          } label: {
+            Image(systemName: "video")
+          }
+          .accessibilityLabel("Video call")
+          .disabled(isStartingCall)
+        }
+
         Button {
           isGroupInfoPresented = true
         } label: {
           Image(systemName: "info.circle")
         }
       }
+    }
+    .fullScreenCover(item: $activeCall) { request in
+      ChatCallView(request: request)
+        .environment(authStore)
     }
     .safeAreaInset(edge: .bottom, spacing: 0) {
       VStack(spacing: 0) {
@@ -1008,6 +1044,40 @@ struct ChannelChatView: View {
     return mentionUsers.compactMap { user in
       lowerText.contains("@\(user.displayName.lowercased())") ? user.stackUserId : nil
     }
+  }
+
+  // MARK: - Calls
+
+  /// Posts the "call started" message (Join card for everyone), then opens the call.
+  @MainActor
+  private func startCall(audioOnly: Bool) async {
+    guard !isStartingCall, activeCall == nil, !ChatCallState.isInCall,
+      let token = authStore.currentSession?.token
+    else { return }
+    isStartingCall = true
+    defer { isStartingCall = false }
+    do {
+      _ = try await ChatAPIService.sendMessage(
+        token: token,
+        channelId: channel.id,
+        body: audioOnly ? ChatCallMessageText.audio : ChatCallMessageText.video,
+        callKind: audioOnly ? "audio" : "video"
+      )
+    } catch {
+      errorMessage = "Could not start the call. Check your internet and try again."
+      return
+    }
+    openCall(audioOnly: audioOnly)
+  }
+
+  private func openCall(audioOnly: Bool) {
+    guard activeCall == nil, !ChatCallState.isInCall else { return }
+    activeCall = ChatCallRequest(
+      channelId: channel.id,
+      conversationId: nil,
+      title: channelDisplayTitle,
+      audioOnly: audioOnly
+    )
   }
 }
 

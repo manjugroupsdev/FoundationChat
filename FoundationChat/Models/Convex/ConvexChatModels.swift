@@ -359,6 +359,15 @@ struct ConvexChatMessage: Decodable, Identifiable, Equatable, Sendable {
   let attachments: [MessageAttachment]?
   let reactions: [MessageReactionInfo]?
   let mentions: [MessageMention]?
+  /// "Call started" message (web or app): shows a Join card.
+  let videoCall: Bool?
+  let audioOnly: Bool?
+
+  /// "audio" / "video" for a live call message, nil for everything else.
+  var callKind: String? {
+    guard videoCall == true, isDeleted != true else { return nil }
+    return audioOnly == true ? "audio" : "video"
+  }
 
   // Compat
   var id: String { _id }
@@ -415,6 +424,8 @@ struct ConvexChatMessage: Decodable, Identifiable, Equatable, Sendable {
     case attachmentUrl
     case reactions
     case mentions
+    case videoCall
+    case audioOnly
   }
 
   init(
@@ -432,7 +443,9 @@ struct ConvexChatMessage: Decodable, Identifiable, Equatable, Sendable {
     _creationTime: Double? = nil,
     attachments: [MessageAttachment]? = nil,
     reactions: [MessageReactionInfo]? = nil,
-    mentions: [MessageMention]? = nil
+    mentions: [MessageMention]? = nil,
+    videoCall: Bool? = nil,
+    audioOnly: Bool? = nil
   ) {
     self._id = _id
     self.channelId = channelId
@@ -449,6 +462,8 @@ struct ConvexChatMessage: Decodable, Identifiable, Equatable, Sendable {
     self.attachments = attachments
     self.reactions = reactions
     self.mentions = mentions
+    self.videoCall = videoCall
+    self.audioOnly = audioOnly
   }
 
   init(from decoder: Decoder) throws {
@@ -500,6 +515,9 @@ struct ConvexChatMessage: Decodable, Identifiable, Equatable, Sendable {
     }
     reactions = try container.decodeIfPresent([MessageReactionInfo].self, forKey: .reactions)
     mentions = try container.decodeIfPresent([MessageMention].self, forKey: .mentions)
+    // Lenient: a bad value must never drop the whole message.
+    videoCall = (try? container.decodeIfPresent(Bool.self, forKey: .videoCall)) ?? nil
+    audioOnly = (try? container.decodeIfPresent(Bool.self, forKey: .audioOnly)) ?? nil
   }
 }
 
@@ -691,6 +709,15 @@ struct ChannelChatMessage: Decodable, Identifiable, Equatable, Sendable {
   let attachments: [MessageAttachment]?
   let reactions: [MessageReactionInfo]?
   let mentions: [MessageMention]?
+  /// "Call started" message (web or app): shows a Join card.
+  let videoCall: Bool?
+  let audioOnly: Bool?
+
+  /// "audio" / "video" for a live call message, nil for everything else.
+  var callKind: String? {
+    guard videoCall == true, isDeleted != true else { return nil }
+    return audioOnly == true ? "audio" : "video"
+  }
 
   // Compat
   var id: String { _id }
@@ -722,7 +749,9 @@ struct ChannelChatMessage: Decodable, Identifiable, Equatable, Sendable {
     _creationTime: Double? = nil,
     attachments: [MessageAttachment]? = nil,
     reactions: [MessageReactionInfo]? = nil,
-    mentions: [MessageMention]? = nil
+    mentions: [MessageMention]? = nil,
+    videoCall: Bool? = nil,
+    audioOnly: Bool? = nil
   ) {
     self._id = _id
     self.channelId = channelId
@@ -738,6 +767,8 @@ struct ChannelChatMessage: Decodable, Identifiable, Equatable, Sendable {
     self.attachments = attachments
     self.reactions = reactions
     self.mentions = mentions
+    self.videoCall = videoCall
+    self.audioOnly = audioOnly
   }
 
   init(_ message: ConvexChatMessage) {
@@ -755,7 +786,9 @@ struct ChannelChatMessage: Decodable, Identifiable, Equatable, Sendable {
       _creationTime: message._creationTime,
       attachments: message.attachments,
       reactions: message.reactions,
-      mentions: message.mentions
+      mentions: message.mentions,
+      videoCall: message.videoCall,
+      audioOnly: message.audioOnly
     )
   }
 }
