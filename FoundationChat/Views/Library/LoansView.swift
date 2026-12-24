@@ -901,14 +901,12 @@ private enum LoanNomineePickerTarget: String, Identifiable {
 }
 
 private enum LoanDatePickerTarget: String, Identifiable {
-    case disbursed
     case repaymentStart
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .disbursed: return "Select Disbursed Date"
         case .repaymentStart: return "Select Repayment Start Month"
         }
     }
@@ -1046,7 +1044,6 @@ private struct LoanRequestSheet: View {
     @State private var selectedNominee2: ConvexStaffListItem?
     @State private var amount = ""
     @State private var interestType = "Flat"
-    @State private var disbursedDate = Date()
     @State private var repaymentStartMonth = Date()
     @State private var tenure = ""
     @State private var submittedDocument = "Aadhaar Card"
@@ -1095,11 +1092,6 @@ private struct LoanRequestSheet: View {
                         }
                     }
 
-                    dateInputField(
-                        title: "Disbursed Date *",
-                        value: dayDisplayFormatter.string(from: disbursedDate),
-                        target: .disbursed
-                    )
                     dateInputField(
                         title: "Repayment Start Month *",
                         value: monthDisplayFormatter.string(from: repaymentStartMonth),
@@ -1266,18 +1258,9 @@ private struct LoanRequestSheet: View {
 
     private func dateBinding(for target: LoanDatePickerTarget) -> Binding<Date> {
         switch target {
-        case .disbursed:
-            return $disbursedDate
         case .repaymentStart:
             return $repaymentStartMonth
         }
-    }
-
-    private var dayDisplayFormatter: DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "MMM d, yyyy"
-        return formatter
     }
 
     private var monthDisplayFormatter: DateFormatter {
@@ -1463,7 +1446,8 @@ private extension LoanRequestSheet {
                     nominee2Name: nominee2.displayName,
                     loanAmount: loanAmount,
                     interestType: interestType,
-                    disbursedDate: AppModuleFormatters.ymd.string(from: disbursedDate),
+                    // Disbursed date is set by Accounts when the loan is paid (same as web).
+                    disbursedDate: nil,
                     repaymentStartMonth: monthFormatter.string(from: repaymentStartMonth),
                     tenureMonths: tenureMonths,
                     submittedDocument: submittedDocument,
