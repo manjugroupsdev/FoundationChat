@@ -362,7 +362,7 @@ enum MarketingConvexAPIService {
         nominee2Name: String? = nil,
         loanAmount: Double,
         interestType: String? = nil,
-        disbursedDate: String,
+        disbursedDate: String? = nil,
         repaymentStartMonth: String,
         tenureMonths: Int,
         submittedDocument: String,
