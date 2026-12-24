@@ -60,7 +60,7 @@ struct SiteVisitOutcomeSheet: View {
     private let sourceTypeOptions = ["walk_in", "cp_visit", "site_visit"]
     private let propertyTypeOptions = ["Plot", "Apartment", "Villa", "Commercial"]
     private let bookingModeOptions = ["Cash", "Cheque", "NEFT", "Online", "Loan"]
-    private let promoTncOptions = ["Default T&C", "Festive T&C", "Custom T&C"]
+    private let promoTncOptions = OutcomeOfferTerms.options
     private let paymentModeOptions = ["Cash", "Cheque", "NEFT", "Online", "Loan"]
     private let documentLanguageOptions = ["English", "Tamil", "Hindi"]
 
@@ -436,7 +436,10 @@ struct SiteVisitOutcomeSheet: View {
             SiteVisitOutcomeTextField("SC Reason", text: $booking.specialConsiderationReason, placeholder: "Enter Details", icon: "doc", axis: .vertical)
             SiteVisitOutcomeTextField("SC Validity", text: $booking.specialConsiderationValidity, placeholder: "Enter Days", icon: "calendar", keyboard: .numberPad)
             SiteVisitOutcomeTextField("Promotional Offers", text: $booking.promotionalOffers, placeholder: "Enter Details", icon: "tag", axis: .vertical)
-            SiteVisitOutcomePicker("Promotional Offers T&C", value: $booking.promotionalOffersTnC, placeholder: "Select Offers", icon: "doc", options: promoTncOptions)
+            SiteVisitOutcomePicker("Promotional Offers T&C", value: $booking.promotionalOffersTnC, placeholder: "Select timeline...", icon: "doc", options: promoTncOptions)
+                .onChange(of: booking.promotionalOffersTnC) { _, value in
+                    if let days = OutcomeOfferTerms.days(in: value) { booking.offerValidityPeriod = days }
+                }
             SiteVisitOutcomeTextField("Promotional Offers Value", text: $booking.promotionalOfferValue, placeholder: "Enter Value", icon: "indianrupeesign", keyboard: .decimalPad)
             SiteVisitOutcomeTextField("Offer Validity Period", text: $booking.offerValidityPeriod, placeholder: "Enter Days", icon: "calendar", keyboard: .numberPad)
         }
@@ -817,6 +820,9 @@ struct SiteVisitOutcomeSheet: View {
             onSelect: { project in
                 selectedProject = project
                 booking.projectName = project.name ?? ""
+                if let terms = OutcomeOfferTerms.label(fromProjectTerms: project.projectOfferTerms) {
+                    booking.promotionalOffersTnC = terms
+                }
                 selectedUnit = nil
                 booking.plotNo = ""
                 showProjectPicker = false
@@ -1975,5 +1981,29 @@ private struct SvFollowUpLocationField: View {
                 return label.isEmpty ? nil : (label, nil, r.location?.lat, r.location?.lng, r.placeId)
             }
         }
+    }
+}
+
+/// Offer T&C choices for the SV / CP outcome booking forms. Same wording the
+/// Android app saves ("Registration within 15 days"); the server reads the
+/// number of days from it for the offer deadline.
+enum OutcomeOfferTerms {
+    static let options = [
+        "Registration within 7 days",
+        "Registration within 15 days",
+        "Registration within 30 days",
+    ]
+
+    /// The days in a T&C text ("15days" or "Registration within 15 days"), or nil.
+    static func days(in text: String) -> String? {
+        let digits = text.filter(\.isNumber)
+        return digits.isEmpty ? nil : digits
+    }
+
+    /// A project's saved offer terms ("15days") as the form's label.
+    static func label(fromProjectTerms terms: String?) -> String? {
+        guard let terms = terms?.trimmingCharacters(in: .whitespacesAndNewlines), !terms.isEmpty else { return nil }
+        if let days = days(in: terms) { return "Registration within \(days) days" }
+        return terms
     }
 }

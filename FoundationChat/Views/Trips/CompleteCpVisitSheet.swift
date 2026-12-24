@@ -127,7 +127,7 @@ struct CompleteCpVisitSheet: View {
     private let sourceTypeOptions = ["Walk-in", "Referral", "Marketing", "Online"]
     private let propertyTypeOptions = ["Plot", "Apartment", "Villa"]
     private let bookingModeOptions = ["Cash", "Cheque", "Online Transfer"]
-    private let promoTncOptions = ["Default T&C", "Festive T&C", "Custom T&C"]
+    private let promoTncOptions = OutcomeOfferTerms.options
     private let paymentModeOptions = ["Lump Sum", "Construction-Linked", "Flexi"]
     private let documentLanguageOptions = ["English", "Tamil", "Hindi"]
 
@@ -957,6 +957,13 @@ struct CompleteCpVisitSheet: View {
             BookingTextField("CEF No", text: $booking.cefNo, placeholder: "Enter CEF No", icon: "doc")
             BookingDateTextField("Booking Date *", text: $booking.bookingDate)
             BookingPickerTextField("Project", text: $booking.project, placeholder: "Select Project", icon: "briefcase", options: projectPickerOptions)
+                .onChange(of: booking.project) { _, name in
+                    // Like Android: the project's offer terms pre-fill the T&C (staff can change it).
+                    let project = projects.first { $0.name?.trimmingCharacters(in: .whitespacesAndNewlines) == name }
+                    if let terms = OutcomeOfferTerms.label(fromProjectTerms: project?.projectOfferTerms) {
+                        booking.promotionalOffersTnc = terms
+                    }
+                }
             BookingPickerTextField("Plot available Only", text: $booking.plot, placeholder: "Select Project First", icon: "briefcase", options: plotPickerOptions)
             BookingPickerTextField("Property Type", text: $booking.propertyType, placeholder: "Select Type", icon: "briefcase", options: propertyTypeOptions)
             BookingPickerTextField("Booking Mode", text: $booking.bookingMode, placeholder: "Select Mode", icon: "briefcase", options: bookingModeOptions)
@@ -980,7 +987,10 @@ struct CompleteCpVisitSheet: View {
             BookingTextField("SC Reason", text: $booking.scReason, axis: .vertical)
             BookingTextField("SC Validity (days)", text: $booking.scValidity, keyboard: .numberPad)
             BookingTextField("Promotional Offers", text: $booking.promotionalOffers, axis: .vertical)
-            BookingPickerTextField("Promotional Offers T&C", text: $booking.promotionalOffersTnc, placeholder: "Select Offers", icon: "indianrupeesign", options: promoTncOptions)
+            BookingPickerTextField("Promotional Offers T&C", text: $booking.promotionalOffersTnc, placeholder: "Select timeline...", icon: "indianrupeesign", options: promoTncOptions)
+                .onChange(of: booking.promotionalOffersTnc) { _, value in
+                    if let days = OutcomeOfferTerms.days(in: value) { booking.offerValidityPeriod = days }
+                }
             BookingTextField("Promotional Offers Value", text: $booking.promotionalOffersValue, keyboard: .decimalPad)
             BookingTextField("Offer Validity Period (days)", text: $booking.offerValidityPeriod, keyboard: .numberPad)
         }
