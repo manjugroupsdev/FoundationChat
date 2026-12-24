@@ -2361,6 +2361,12 @@ private struct CreateCpVisitSheet: View {
     /// some of the time, leaving the form half-updated with no message.)
     @State private var jointSelectionMessage: String?
     @State private var selectedLmo: ConvexStaffListItem?
+    // SV cum CP only: the linked site visit's team (same as the SV form).
+    @State private var svTeamHod: ConvexStaffListItem?
+    @State private var svTeamSeniorManager: ConvexStaffListItem?
+    @State private var svTeamGm: ConvexStaffListItem?
+    @State private var svTeamAvp: ConvexStaffListItem?
+    @State private var svTeamPickerRole: CpSvTeamRole?
     @State private var leadMatches: [TelecallerLeadSearchData] = []
     @State private var selectedLead: TelecallerLeadSearchData?
     @State private var autofilledClientValues: [String: String] = [:]
@@ -2483,6 +2489,9 @@ private struct CreateCpVisitSheet: View {
 
                     staffPicker
                     lmoPicker
+                    if isSvTeamRequired {
+                        svTeamPickers
+                    }
                     projectPicker
                     if isJointCp {
                         jointPartnerPicker
@@ -2722,6 +2731,34 @@ private struct CreateCpVisitSheet: View {
             )
             .appLibraryNativeSheet([.medium, .large])
         }
+        .sheet(item: $svTeamPickerRole) { role in
+            NativeSearchableSelectionSheet(
+                title: "Select \(role.title)",
+                prompt: "Search staff",
+                items: svTeamCandidates(for: role),
+                selectedId: svTeamSelection(for: role)?.id,
+                searchText: { item in
+                    [item.displayName, item.employeeId, item.designation, item.department, item.phone]
+                        .compactMap(\.self)
+                        .joined(separator: " ")
+                },
+                rowContent: { item, isSelected in
+                    staffSelectionRow(item, isSelected: isSelected)
+                },
+                onSelect: { item in
+                    switch role {
+                    case .hod: svTeamHod = item
+                    case .seniorManager: svTeamSeniorManager = item
+                    case .gm: svTeamGm = item
+                    case .avp: svTeamAvp = item
+                    }
+                    svTeamPickerRole = nil
+                }
+            )
+            .appLibraryNativeSheet([.medium, .large])
+        }
+        .onChange(of: selectedStaff?.id) { _, _ in prefillSvTeamHod() }
+        .onChange(of: isSvTeamRequired) { _, required in if required { prefillSvTeamHod() } }
         .sheet(isPresented: $showLmoPicker) {
             NativeSearchableSelectionSheet(
                 title: "Select LMO / Channel Partner / BDO",
@@ -2946,6 +2983,62 @@ private struct CreateCpVisitSheet: View {
             let salesMarketing = department.contains("sales") && department.contains("marketing")
             return telesalesLmo || channelPartner || salesMarketing
         }
+    }
+
+    private var isSvTeamRequired: Bool {
+        canBeOutOfStation && !isOutOfStation
+    }
+
+    private var svTeamPickers: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(CpSvTeamRole.allCases) { role in
+                pickerShell(title: "\(role.title) *", icon: "person.badge.shield.checkmark") {
+                    Button {
+                        svTeamPickerRole = role
+                    } label: {
+                        pickerLabel(svTeamSelection(for: role)?.displayName ?? "Select \(role.title)")
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLoadingStaff || staff.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func svTeamSelection(for role: CpSvTeamRole) -> ConvexStaffListItem? {
+        switch role {
+        case .hod: return svTeamHod
+        case .seniorManager: return svTeamSeniorManager
+        case .gm: return svTeamGm
+        case .avp: return svTeamAvp
+        }
+    }
+
+    /// Same lists as the web SV cum CP form: HOD = any active staff; the
+    /// others = active Sales & Marketing staff.
+    private func svTeamCandidates(for role: CpSvTeamRole) -> [ConvexStaffListItem] {
+        func norm(_ value: String?) -> String {
+            var text = (value ?? "").lowercased().replacingOccurrences(of: "&", with: " and ")
+            text = text.replacingOccurrences(of: "[^a-z0-9]+", with: " ", options: .regularExpression)
+            return text.trimmingCharacters(in: .whitespaces)
+        }
+        return staff.filter { item in
+            guard (item.status ?? "active").caseInsensitiveCompare("active") == .orderedSame else { return false }
+            if role == .hod { return true }
+            let department = norm(item.department)
+            let roleText = norm("\(item.designation ?? "") \(item.role ?? "")")
+            return (department.contains("sales") && department.contains("marketing"))
+                || (roleText.contains("sales") && roleText.contains("marketing"))
+        }
+    }
+
+    /// Pre-fill HOD from the field staff's reporting manager (editable).
+    private func prefillSvTeamHod() {
+        guard isSvTeamRequired, svTeamHod == nil,
+              let managerId = selectedStaff?.reportingTo?.blankToNil,
+              let manager = staff.first(where: { $0.id == managerId })
+        else { return }
+        svTeamHod = manager
     }
 
     /// With no lead owner to use, default the LMO to the logged-in staff
@@ -3747,6 +3840,11 @@ private struct CreateCpVisitSheet: View {
             errorMessage = "Select the LMO, Channel Partner, or BDO"
             return
         }
+        if isSvTeamRequired,
+           let missing = CpSvTeamRole.allCases.first(where: { svTeamSelection(for: $0)?.id.nilIfEmpty == nil }) {
+            errorMessage = "Select \(missing.title) for SV cum CP"
+            return
+        }
         if isOutOfStationHandoff {
             guard let token = authStore.currentSession?.token,
                   let projectId = selectedProject?.id
@@ -3854,7 +3952,12 @@ private struct CreateCpVisitSheet: View {
             pincode: normalizedPincode,
             // Only the second selection is sent here; assignedStaffId carries
             // the first. The server resolves and snapshots owner/reviewer roles.
-            jointStaffIds: jointParticipantIds
+            jointStaffIds: jointParticipantIds,
+            // SV cum CP only: the linked site visit's team.
+            hodStaffId: isSvTeamRequired ? svTeamHod?.id : nil,
+            avpStaffId: isSvTeamRequired ? svTeamAvp?.id : nil,
+            gmStaffId: isSvTeamRequired ? svTeamGm?.id : nil,
+            seniorManagerStaffId: isSvTeamRequired ? svTeamSeniorManager?.id : nil
         )
 
         do {
@@ -4522,6 +4625,20 @@ struct CpMapSearchResult: Identifiable {
         if types.contains("real_estate_agency") { return "building.2.crop.circle" }
         if types.contains("general_contractor") { return "hammer.circle" }
         return "mappin.circle"
+    }
+}
+
+/// SV cum CP site visit team roles, in the SV form's order.
+private enum CpSvTeamRole: String, CaseIterable, Identifiable {
+    case hod, seniorManager, gm, avp
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .hod: return "HOD"
+        case .seniorManager: return "Senior Manager"
+        case .gm: return "GM"
+        case .avp: return "AVP"
+        }
     }
 }
 

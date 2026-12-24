@@ -1790,6 +1790,12 @@ struct CreateCpVisitRequest: Encodable, Sendable {
     // Joint CP only: both unique participants. Ignored server-side for every
     // other cpType. Defaulted so existing call sites keep compiling.
     var jointStaffIds: [String]? = nil
+    // SV cum CP only: the linked site visit's team. Nil for other types
+    // (omitted from the JSON). Defaulted so existing call sites keep compiling.
+    var hodStaffId: String? = nil
+    var avpStaffId: String? = nil
+    var gmStaffId: String? = nil
+    var seniorManagerStaffId: String? = nil
 }
 
 struct CreateSiteVisitRequest: Encodable, Sendable {
