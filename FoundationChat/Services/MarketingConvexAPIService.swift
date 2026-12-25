@@ -248,6 +248,8 @@ enum MarketingConvexAPIService {
         let originalDocument: String?
         let purpose: String?
         let notes: String?
+        // Salary advance only, "yyyy-MM". nil is left out of the JSON.
+        var advanceMonth: String? = nil
     }
 
     private struct CreateSalaryAdvanceRequest: Encodable {
@@ -396,7 +398,8 @@ enum MarketingConvexAPIService {
     static func createSalaryAdvanceRequest(
         token: String,
         amount: Double,
-        purpose: String?
+        purpose: String?,
+        advanceMonth: String? = nil
     ) async throws -> String {
         let request = CreateLoanRequest(
             staffId: nil,
@@ -413,7 +416,8 @@ enum MarketingConvexAPIService {
             submittedDocument: nil,
             originalDocument: nil,
             purpose: purpose?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? purpose : "Salary Advance",
-            notes: nil
+            notes: nil,
+            advanceMonth: advanceMonth
         )
         let data = try await post(path: "/api/hr/loans/apply", token: token, body: request)
         let wrapper = try await decode(LoanMutationResponse.self, from: data)
