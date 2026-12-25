@@ -1173,9 +1173,10 @@ private struct LoanRequestSheet: View {
             .appLibraryNativeSheet([.height(520), .large])
         }
         .sheet(item: $datePickerTarget) { target in
-            LoanDatePickerSheet(
+            LoanMonthPickerSheet(
                 title: target.title,
-                selection: dateBinding(for: target)
+                selection: dateBinding(for: target),
+                minMonth: LoanMonthMath.startOfCurrentMonth()
             )
             .appLibraryNativeSheet([.height(360)])
         }
@@ -1276,10 +1277,60 @@ private struct LoanRequestSheet: View {
     }
 }
 
-private struct LoanDatePickerSheet: View {
+/// Month arithmetic for the loan and salary-advance month pickers (device calendar).
+enum LoanMonthMath {
+    static func monthStart(_ date: Date, calendar: Calendar = .current) -> Date {
+        calendar.date(from: calendar.dateComponents([.year, .month], from: date)) ?? date
+    }
+
+    static func startOfCurrentMonth(now: Date = Date(), calendar: Calendar = .current) -> Date {
+        monthStart(now, calendar: calendar)
+    }
+
+    /// The month start of `date`, moved inside [minMonth, maxMonth] when given.
+    static func clamp(_ date: Date, minMonth: Date?, maxMonth: Date?, calendar: Calendar = .current) -> Date {
+        let month = monthStart(date, calendar: calendar)
+        if let minMonth, month < monthStart(minMonth, calendar: calendar) { return monthStart(minMonth, calendar: calendar) }
+        if let maxMonth, month > monthStart(maxMonth, calendar: calendar) { return monthStart(maxMonth, calendar: calendar) }
+        return month
+    }
+
+    /// "yyyy-MM", the format the server and the web form use.
+    static func iso(_ date: Date, calendar: Calendar = .current) -> String {
+        let parts = calendar.dateComponents([.year, .month], from: date)
+        return String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 1)
+    }
+}
+
+/// Month + year only (no day), like the web month picker.
+private struct LoanMonthPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     @Binding var selection: Date
+    var minMonth: Date? = nil
+    var maxMonth: Date? = nil
+
+    @State private var month = 1
+    @State private var year = 2026
+
+    private let calendar = Calendar.current
+
+    private var years: [Int] {
+        let current = calendar.component(.year, from: Date())
+        let low = minMonth.map { calendar.component(.year, from: $0) } ?? current - 5
+        let high = maxMonth.map { calendar.component(.year, from: $0) } ?? current + 5
+        return Array(low...max(low, high))
+    }
+
+    private func isAllowed(month: Int, year: Int) -> Bool {
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: 1)) else { return false }
+        return LoanMonthMath.clamp(date, minMonth: minMonth, maxMonth: maxMonth, calendar: calendar) == date
+    }
+
+    private func apply() {
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: 1)) else { return }
+        selection = LoanMonthMath.clamp(date, minMonth: minMonth, maxMonth: maxMonth, calendar: calendar)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1288,7 +1339,7 @@ private struct LoanDatePickerSheet: View {
                     Text(title)
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(Color.appPrimaryText)
-                    Text("Choose a date")
+                    Text("Choose a month")
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(Color.appSecondaryText)
                 }
@@ -1303,15 +1354,47 @@ private struct LoanDatePickerSheet: View {
             .padding(.top, 24)
             .padding(.bottom, 8)
 
-            DatePicker("", selection: $selection, displayedComponents: .date)
-                .datePickerStyle(.wheel)
-                .labelsHidden()
+            HStack(spacing: 0) {
+                Picker("Month", selection: $month) {
+                    ForEach(1...12, id: \.self) { value in
+                        Text(calendar.monthSymbols[value - 1])
+                            .foregroundStyle(isAllowed(month: value, year: year) ? Color.appPrimaryText : Color.appSecondaryText.opacity(0.4))
+                            .tag(value)
+                    }
+                }
+                .pickerStyle(.wheel)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, 10)
+
+                Picker("Year", selection: $year) {
+                    ForEach(years, id: \.self) { value in
+                        Text(String(value)).tag(value)
+                    }
+                }
+                .pickerStyle(.wheel)
+                .frame(maxWidth: .infinity)
+            }
+            .labelsHidden()
+            .padding(.horizontal, 10)
 
             Spacer(minLength: 0)
         }
         .background(Color.appSurface.ignoresSafeArea())
+        .onAppear {
+            let start = LoanMonthMath.clamp(selection, minMonth: minMonth, maxMonth: maxMonth, calendar: calendar)
+            month = calendar.component(.month, from: start)
+            year = calendar.component(.year, from: start)
+            selection = start
+        }
+        // A month outside the range snaps back to the nearest allowed month.
+        .onChange(of: month) { _, _ in apply(); syncFromSelection() }
+        .onChange(of: year) { _, _ in apply(); syncFromSelection() }
+    }
+
+    private func syncFromSelection() {
+        let m = calendar.component(.month, from: selection)
+        let y = calendar.component(.year, from: selection)
+        if m != month { month = m }
+        if y != year { year = y }
     }
 }
 
@@ -1409,6 +1492,11 @@ private extension LoanRequestSheet {
             errorMessage = "Select Nominee 2."
             return
         }
+        // Same rule as the web form: this month onwards.
+        guard LoanMonthMath.monthStart(repaymentStartMonth) >= LoanMonthMath.startOfCurrentMonth() else {
+            errorMessage = "Repayment start month can't be in the past."
+            return
+        }
         guard nominee1.id != nominee2.id else {
             errorMessage = "Nominee 1 and Nominee 2 cannot be the same person."
             return
@@ -1475,6 +1563,9 @@ private struct SalaryAdvanceRequestSheet: View {
 
     @State private var amount = ""
     @State private var purpose = ""
+    // This month or earlier, defaults to this month (same as the web form).
+    @State private var advanceMonth = LoanMonthMath.startOfCurrentMonth()
+    @State private var showAdvanceMonthPicker = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
@@ -1494,6 +1585,8 @@ private struct SalaryAdvanceRequestSheet: View {
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.appSecondaryText)
                         .padding(.bottom, 16)
+
+                    advanceMonthField
 
                     advanceInput(title: "Amount *", placeholder: "Enter Amount", icon: "indianrupeesign.circle", text: $amount, keyboard: .decimalPad)
                     advanceInput(title: "Purpose", placeholder: "Enter Details", icon: "doc.text", text: $purpose, keyboard: .default, minHeight: 80, axis: .vertical)
@@ -1540,6 +1633,48 @@ private struct SalaryAdvanceRequestSheet: View {
             }
         }
         .appCompactSheetCTAContainer()
+        .sheet(isPresented: $showAdvanceMonthPicker) {
+            LoanMonthPickerSheet(
+                title: "Select Advance Month",
+                selection: $advanceMonth,
+                maxMonth: LoanMonthMath.startOfCurrentMonth()
+            )
+            .appLibraryNativeSheet([.height(360)])
+        }
+    }
+
+    private var advanceMonthField: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Advance Month *")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.appPrimaryText)
+            Button {
+                showAdvanceMonthPicker = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(Color.appSecondaryText)
+                        .frame(width: 20)
+                    Text(advanceMonth.formatted(.dateTime.month(.wide).year()))
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(Color.appPrimaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+                .background(Color.appFieldBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.appSeparator, lineWidth: 1)
+                }
+            }
+            .buttonStyle(.plain)
+            Text("Future months are not available.")
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(Color.appSecondaryText)
+        }
+        .padding(.bottom, 12)
     }
 
     private func advanceInput(
@@ -1589,6 +1724,11 @@ private struct SalaryAdvanceRequestSheet: View {
             return
         }
         let trimmedPurpose = purpose.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard LoanMonthMath.monthStart(advanceMonth) <= LoanMonthMath.startOfCurrentMonth() else {
+            errorMessage = "Future advance months are not allowed."
+            return
+        }
+        let advanceMonthIso = LoanMonthMath.iso(advanceMonth)
 
         Task {
             isSubmitting = true
@@ -1597,7 +1737,8 @@ private struct SalaryAdvanceRequestSheet: View {
                 try await MarketingConvexAPIService.createSalaryAdvanceRequest(
                     token: token,
                     amount: advanceAmount,
-                    purpose: trimmedPurpose.isEmpty ? nil : trimmedPurpose
+                    purpose: trimmedPurpose.isEmpty ? nil : trimmedPurpose,
+                    advanceMonth: advanceMonthIso
                 )
                 await onSubmitted()
                 dismiss()
